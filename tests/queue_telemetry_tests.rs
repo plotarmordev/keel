@@ -5,7 +5,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use keel::config::{KeelConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
+use keel::config::{KeelConfig, MetricKeyConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
 use keel::queue::{
     check_pause_window_fit, create_gang_tickets, create_ticket, daemon_tick, enqueue_lease,
     enqueue_lease_with_hook, ensure_target_layout, format_queue_table, is_valid_remote_unit,
@@ -22,8 +22,9 @@ use keel::telemetry::{
     detect_mac_external_gpu_apps, detect_mac_external_gpu_apps_with_tree, format_status_card,
     open_keel_db, parse_mac_ioreg_metal, parse_mac_vm_stat, parse_nvidia_apps_csv,
     parse_nvidia_apps_csv_with_pids, parse_nvidia_gpu_csv, parse_proc_meminfo,
-    parse_prometheus_metrics, parse_ps_uid_lstart_comm, probe_mac_hardware_inline,
-    read_live_lease_entries, read_lock_holders, record_and_score, split_sections,
+    parse_prometheus_metrics, parse_ps_uid_lstart_comm, parse_service_snapshot,
+    probe_mac_hardware_inline, read_live_lease_entries, read_lock_holders, record_and_score,
+    split_sections,
     ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot, WorthItSummary,
 };
 use std::collections::{HashMap, HashSet};
@@ -1868,4 +1869,83 @@ fn remote_node_gpu_attribution_follows_active_lease_policy() {
         false,
     );
     assert!(apps[0].leased && apps[0].attribution == "remote-owner");
+}
+
+#[test]
+fn service_health_accepts_healthy_status_alongside_ok() {
+    let svc = ServiceConfig::default();
+    let mk = MetricKeyConfig::default();
+
+    // oMLX-style payload: "healthy" must count as up, same as "ok" and {"ok":true}.
+    let s = parse_service_snapshot(
+        &svc,
+        &mk,
+        Some(r#"{"status":"healthy"}"#),
+        None,
+        None,
+        None,
+    );
+    assert!(s.healthy, "status==healthy should mark the service up");
+    let s = parse_service_snapshot(&svc, &mk, Some(r#"{"status":"ok"}"#), None, None, None);
+    assert!(s.healthy, "status==ok keeps working");
+    let s = parse_service_snapshot(&svc, &mk, Some(r#"{"ok":true}"#), None, None, None);
+    assert!(s.healthy, "boolean ok:true keeps working");
+
+    let s = parse_service_snapshot(
+        &svc,
+        &mk,
+        Some(r#"{"status":"degraded"}"#),
+        None,
+        None,
+        None,
+    );
+    assert!(!s.healthy, "unknown statuses must not mark the service up");
+    let s = parse_service_snapshot(&svc, &mk, Some("{}"), None, None, None);
+    assert!(!s.healthy);
+}
+
+#[test]
+fn service_health_reads_engine_pool_resident_model_memory() {
+    let svc = ServiceConfig::default();
+    let mk = MetricKeyConfig::default();
+
+    // oMLX reports resident model memory under engine_pool.current_model_memory
+    // (bytes): 68 GB must surface as memory_active_gb = 68.0.
+    let s = parse_service_snapshot(
+        &svc,
+        &mk,
+        Some(r#"{"status":"healthy","engine_pool":{"current_model_memory":68000000000}}"#),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(s.memory_active_gb, Some(68.0));
+
+    // Zero resident memory reads as no active memory, not Some(0.0).
+    let s = parse_service_snapshot(
+        &svc,
+        &mk,
+        Some(r#"{"status":"healthy","engine_pool":{"current_model_memory":0}}"#),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(s.memory_active_gb, None);
+
+    // The generic memory.active field wins when both shapes are present.
+    let s = parse_service_snapshot(
+        &svc,
+        &mk,
+        Some(
+            r#"{"status":"ok","memory":{"active":1000000000},"engine_pool":{"current_model_memory":68000000000}}"#,
+        ),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(s.memory_active_gb, Some(1.0));
+
+    // No memory fields at all stays None.
+    let s = parse_service_snapshot(&svc, &mk, Some(r#"{"status":"ok"}"#), None, None, None);
+    assert_eq!(s.memory_active_gb, None);
 }

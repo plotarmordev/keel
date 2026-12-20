@@ -1219,8 +1219,10 @@ pub fn parse_service_snapshot(
     };
 
     if let Some(v) = health_raw.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok()) {
-        snap.healthy = v.get("status").and_then(|x| x.as_str()) == Some("ok")
-            || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
+        snap.healthy = matches!(
+            v.get("status").and_then(|x| x.as_str()),
+            Some("ok" | "healthy")
+        ) || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
         snap.model_id = v
             .get("model")
             .and_then(|x| x.as_str())
@@ -1244,12 +1246,19 @@ pub fn parse_service_snapshot(
         snap.prompt_tokens_total = bounded_u64("prompt_tokens_total");
         snap.cached_tokens_total = bounded_u64("cached_tokens_total");
         snap.generation_tokens_total = bounded_u64("generation_tokens_total");
-        if let Some(mem) = v
+        let active_mem = v
             .get("memory")
             .and_then(|m| m.get("active"))
             .and_then(|x| x.as_u64())
             .filter(|&n| n > 0)
-        {
+            .or_else(|| {
+                // Engine-pool resident-model memory (oMLX /health shape).
+                v.get("engine_pool")
+                    .and_then(|m| m.get("current_model_memory"))
+                    .and_then(|x| x.as_u64())
+                    .filter(|&n| n > 0)
+            });
+        if let Some(mem) = active_mem {
             snap.memory_active_gb = Some((bytes_to_gb(mem) * 100.0).round() / 100.0);
         }
         if let Some(live) = v.get("live") {
