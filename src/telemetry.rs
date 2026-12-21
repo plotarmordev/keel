@@ -1219,8 +1219,10 @@ pub fn parse_service_snapshot(
     };
 
     if let Some(v) = health_raw.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok()) {
-        snap.healthy = v.get("status").and_then(|x| x.as_str()) == Some("ok")
-            || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
+        snap.healthy = matches!(
+            v.get("status").and_then(|x| x.as_str()),
+            Some("ok" | "healthy")
+        ) || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
         snap.model_id = v
             .get("model")
             .and_then(|x| x.as_str())
@@ -1244,11 +1246,16 @@ pub fn parse_service_snapshot(
         snap.prompt_tokens_total = bounded_u64("prompt_tokens_total");
         snap.cached_tokens_total = bounded_u64("cached_tokens_total");
         snap.generation_tokens_total = bounded_u64("generation_tokens_total");
-        if let Some(mem) = v
-            .get("memory")
-            .and_then(|m| m.get("active"))
-            .and_then(|x| x.as_u64())
-            .filter(|&n| n > 0)
+        // Resident model memory in bytes: `memory.active`, or `engine_pool.current_model_memory`
+        // for servers that report the memory held by their loaded models that way.
+        let resident_bytes = |section: &str, key: &str| {
+            v.get(section)
+                .and_then(|m| m.get(key))
+                .and_then(|x| x.as_u64())
+                .filter(|&n| n > 0)
+        };
+        if let Some(mem) = resident_bytes("memory", "active")
+            .or_else(|| resident_bytes("engine_pool", "current_model_memory"))
         {
             snap.memory_active_gb = Some((bytes_to_gb(mem) * 100.0).round() / 100.0);
         }

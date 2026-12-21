@@ -5,7 +5,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use keel::config::{KeelConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
+use keel::config::{KeelConfig, MetricKeyConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
 use keel::queue::{
     check_pause_window_fit, create_gang_tickets, create_ticket, daemon_tick, enqueue_lease,
     enqueue_lease_with_hook, ensure_target_layout, format_queue_table, is_valid_remote_unit,
@@ -22,9 +22,10 @@ use keel::telemetry::{
     detect_mac_external_gpu_apps, detect_mac_external_gpu_apps_with_tree, format_status_card,
     open_keel_db, parse_mac_ioreg_metal, parse_mac_vm_stat, parse_nvidia_apps_csv,
     parse_nvidia_apps_csv_with_pids, parse_nvidia_gpu_csv, parse_proc_meminfo,
-    parse_prometheus_metrics, parse_ps_uid_lstart_comm, probe_mac_hardware_inline,
-    read_live_lease_entries, read_lock_holders, record_and_score, split_sections,
-    ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot, WorthItSummary,
+    parse_prometheus_metrics, parse_ps_uid_lstart_comm, parse_service_snapshot,
+    probe_mac_hardware_inline, read_live_lease_entries, read_lock_holders, record_and_score,
+    split_sections, ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot,
+    WorthItSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -1243,6 +1244,41 @@ async fn model_agnostic_v1_models_autodiscovery_and_rendering() {
     assert_eq!(card.lines().count(), 6);
     assert!(!c.contains("GiB") && !w.contains("GiB") && !html.contains("GiB"));
     server.abort();
+}
+
+#[test]
+fn health_status_healthy_and_engine_pool_resident_memory() {
+    let svc = ServiceConfig {
+        name: "llm".into(),
+        node: "mac-workstation".into(),
+        ..ServiceConfig::default()
+    };
+    let keys = MetricKeyConfig::default();
+    let parse = |health: &str| parse_service_snapshot(&svc, &keys, Some(health), None, None, None);
+
+    let snap = parse(
+        r#"{"status":"healthy","engine_pool":{"model_count":4,"loaded_count":1,"current_model_memory":20435174024}}"#,
+    );
+    assert!(snap.healthy);
+    assert_eq!(snap.memory_active_gb, Some(20.44));
+
+    assert!(parse(r#"{"status":"ok"}"#).healthy);
+    assert!(!parse(r#"{"status":"starting"}"#).healthy);
+
+    let missing = parse(r#"{"status":"healthy","engine_pool":{"loaded_count":0}}"#);
+    assert!(missing.healthy);
+    assert_eq!(missing.memory_active_gb, None);
+    let not_a_number =
+        parse(r#"{"status":"healthy","engine_pool":{"current_model_memory":"20435174024"}}"#);
+    assert_eq!(not_a_number.memory_active_gb, None);
+    let negative = parse(r#"{"status":"healthy","engine_pool":{"current_model_memory":-1}}"#);
+    assert_eq!(negative.memory_active_gb, None);
+
+    // `memory.active` keeps precedence when a server reports both.
+    let both = parse(
+        r#"{"status":"ok","memory":{"active":1000000000},"engine_pool":{"current_model_memory":20435174024}}"#,
+    );
+    assert_eq!(both.memory_active_gb, Some(1.0));
 }
 
 /// Regression guard: zero hardcoded models, engines, personal cluster names, or personal paths in `src/*.rs`.
