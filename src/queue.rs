@@ -4224,7 +4224,6 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
         }
     }
 
-    let my_uid = unsafe { libc::getuid() };
     let targets = discover_lock_targets(lock_root, &cfg.known_lock_targets());
     let queues = ["tickets", "state/cpu/tickets"];
     for (target, queue) in targets.iter().flat_map(|t| queues.map(|q| (t, q))) {
@@ -4237,38 +4236,7 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
                 .into_iter()
                 .find(|(m, _)| m.lease_id.as_deref() == Some(lease_id) || m.ticket == lease_id)
             {
-                if file_uid != my_uid {
-                    return Err(format!("refusing to signal lease {lease_id}: ticket file owned by uid {file_uid} != {my_uid}"));
-                }
-                if t.birth.is_empty() {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: missing process birth timestamp"
-                    ));
-                }
-                let (proc_uid, comm, cur_birth) = proc_identity(t.pid).ok_or_else(|| {
-                    format!(
-                        "refusing to signal lease {lease_id}: pid {} not verifiable",
-                        t.pid
-                    )
-                })?;
-                if proc_uid != my_uid || cur_birth != t.birth {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: PID/UID/birth mismatch"
-                    ));
-                }
-                let comm_low = comm.to_ascii_lowercase();
-                let is_keel_bin = comm_low == "keel"
-                    || comm_low.starts_with("keel-")
-                    || comm_low.starts_with("keel.");
-                if !is_keel_bin {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: target pid {} is '{comm}', not keel",
-                        t.pid
-                    ));
-                }
-                if t.pid != std::process::id() {
-                    unsafe { libc::kill(t.pid as i32, libc::SIGTERM) };
-                }
+                signal_verified(lease_id, file_uid, t.pid, &t.birth)?;
                 return Ok(format!(
                     "Signalled verified keel lease {lease_id} (pid {}) on {target}",
                     t.pid
@@ -4276,7 +4244,59 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
             }
         }
     }
+    // A run without a GPU holds no ticket while another gate blocks it, only its waiter record.
+    if let Some((rec, file_uid)) = open_waiter_record(cfg, lease_id) {
+        signal_verified(lease_id, file_uid, rec.pid, &rec.birth)?;
+        return Ok(format!(
+            "Signalled verified keel lease {lease_id} (pid {})",
+            rec.pid
+        ));
+    }
     Err(format!("lease '{lease_id}' not found"))
+}
+
+/// A waiter record and the owner of the very file it was read from.
+fn open_waiter_record(cfg: &KeelConfig, lease_id: &str) -> Option<(WaiterRecord, u32)> {
+    if !is_valid_lease_id(lease_id) {
+        return None;
+    }
+    let dir = cfg.effective_lock_dir().join("waiters");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{lease_id}.json")))
+        .ok()?;
+    let uid = file.metadata().ok()?.uid();
+    let rec: WaiterRecord = serde_json::from_reader(file).ok()?;
+    (rec.lease_id == lease_id).then_some((rec, uid))
+}
+
+/// SIGTERM the supervisor named in a file this account owns, once the process proves to be it.
+fn signal_verified(lease_id: &str, file_uid: u32, pid: u32, birth: &str) -> Result<(), String> {
+    let my_uid = unsafe { libc::getuid() };
+    let refuse = |why: String| Err(format!("refusing to signal lease {lease_id}: {why}"));
+    if file_uid != my_uid {
+        return refuse(format!("ticket file owned by uid {file_uid} != {my_uid}"));
+    }
+    if birth.is_empty() {
+        return refuse("missing process birth timestamp".into());
+    }
+    let Some((proc_uid, comm, cur_birth)) = proc_identity(pid) else {
+        return refuse(format!("pid {pid} not verifiable"));
+    };
+    if proc_uid != my_uid || cur_birth != birth {
+        return refuse("PID/UID/birth mismatch".into());
+    }
+    let comm_low = comm.to_ascii_lowercase();
+    let is_keel_bin =
+        comm_low == "keel" || comm_low.starts_with("keel-") || comm_low.starts_with("keel.");
+    if !is_keel_bin {
+        return refuse(format!("target pid {pid} is '{comm}', not keel"));
+    }
+    if pid != std::process::id() {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    Ok(())
 }
 
 pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String> {

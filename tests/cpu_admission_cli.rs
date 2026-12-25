@@ -350,6 +350,75 @@ fn a_cpu_only_run_can_be_released_while_it_runs_or_waits() {
 }
 
 #[test]
+fn a_run_blocked_before_the_cpu_queue_is_released_through_its_waiter_record() {
+    let mut rig = Rig::new(&[("node-a", "host-a", 8)]);
+    // No reading of the host's cores: the run waits without a ticket in any queue.
+    rig.nodes.clear();
+    rig.telemetry();
+    rig.run("waits", "node-a", "2");
+    rig.wait_refused("waits", "core count unknown");
+    let rows = list_queue(&rig.cfg).unwrap();
+    assert_eq!((rows.len(), rows[0].source.as_str()), (1, "waiter"));
+    let id = rows[0].id.clone();
+    // The same proof of identity as for a ticket: a reused PID is never signalled.
+    let record = rig.path(&format!("locks/waiters/{id}.json"));
+    let genuine = fs::read_to_string(&record).unwrap();
+    let mut forged: serde_json::Value = serde_json::from_str(&genuine).unwrap();
+    forged["birth"] = "Mon Jan 1 00:00:00 2001".into();
+    fs::write(&record, forged.to_string()).unwrap();
+    let refused = release_lease(&rig.cfg, &id).unwrap_err();
+    assert!(refused.contains("PID/UID/birth mismatch"), "{refused}");
+    fs::write(&record, genuine).unwrap();
+    release_lease(&rig.cfg, &id).unwrap();
+    let (_, mut child) = rig.running.pop().unwrap();
+    let status = rig.wait_for("the released run to exit", |_| child.try_wait().unwrap());
+    assert_eq!(status.code(), Some(keel::queue::EXIT_SIGNAL));
+}
+
+#[test]
+fn cpu_tickets_never_store_the_command_line() {
+    let mut rig = Rig::new(&[("node-a", "host-a", 8)]);
+    rig.run("--token=hunter2", "node-a", "2");
+    rig.wait_started("--token=hunter2");
+    let tickets = fs::read_dir(rig.path("locks/node-a/state/cpu/tickets")).unwrap();
+    let tickets: Vec<String> = tickets
+        .map(|t| fs::read_to_string(t.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(tickets.len(), 1);
+    assert!(!tickets[0].contains("hunter2"), "{}", tickets[0]);
+    rig.finish("--token=hunter2");
+}
+
+#[test]
+fn a_queued_job_follows_its_host_to_a_smaller_size_and_keeps_its_place() {
+    let mut rig = Rig::new(&[("node-a", "host-a", 36)]);
+    rig.run("blocker", "node-a", "4");
+    rig.wait_started("blocker");
+    rig.run("all", "node-a", "all");
+    rig.wait_refused("all", "30 cores wanted");
+    rig.run("late", "node-a", "2");
+    rig.wait_refused("late", "CPU budget");
+    let place = |r: &Rig| {
+        let rows = list_queue(&r.cfg).unwrap();
+        let row = rows.iter().find(|e| e.state == LeaseState::Queued).unwrap();
+        (row.id.clone(), row.queued_at, row.cpu.to_string())
+    };
+    let (id, queued_at, _) = place(&rig);
+    // Thirty cores are never coming back: 17 is all of this host now.
+    rig.nodes[0].cores = 20;
+    let resized = (id, queued_at, "17".to_string());
+    rig.wait_for("the ticket to shrink", |r| {
+        (place(r) == resized).then_some(())
+    });
+    rig.finish("blocker");
+    rig.wait_started("all");
+    assert_eq!(rig.started(), ["blocker", "all"], "{}", rig.journal());
+    rig.finish("all");
+    rig.wait_started("late");
+    rig.finish("late");
+}
+
+#[test]
 fn a_durable_job_keeps_its_cores_and_its_place_across_a_waiter_restart() {
     let mut rig = Rig::new(&[("node-a", "host-a", 8)]);
     rig.run("blocker", "node-a", "6");

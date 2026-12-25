@@ -219,6 +219,31 @@ fn tick_counters_parse_and_wrap() {
 }
 
 #[test]
+fn a_pinned_process_sees_only_the_idle_time_of_its_own_cpus() {
+    // CPUs 0, 1 and 8 are busy, 2 and 3 idle: two idle cores on the host, none for a job pinned
+    // to the busy three.
+    let stat = |busy: u32, idle: u32| {
+        format!(
+            "cpu  {0} 0 0 {1} 0 0 0 0 0 0\ncpu0 {busy} 0 0 9 0 0 0 0 0 0\ncpu1 {busy} 0 0 9 0 0 0 0 0 0\n\
+             cpu2 9 0 0 {idle} 0 0 0 0 0 0\ncpu3 9 0 0 {idle} 0 0 0 0 0 0\n\
+             cpu8 {busy} 0 0 9 0 0 0 0 0 0\nintr 12345\n",
+            3 * busy + 18,
+            2 * idle + 27
+        )
+    };
+    let idle = |allowed: &str| {
+        let (before, _) = Ticks::parse_allowed(&stat(100, 100), allowed).unwrap();
+        let (after, cpus) = Ticks::parse_allowed(&stat(200, 200), allowed).unwrap();
+        (after.idle_share(before).unwrap() * f64::from(cpus), cpus)
+    };
+    assert_eq!(idle("\t0-1,8"), (0.0, 3));
+    assert_eq!(idle("2-3"), (2.0, 2));
+    // CPUs that are allowed but offline have no counters and do not count.
+    assert_eq!(idle("0-63"), (2.0, 5));
+    assert_eq!(Ticks::parse_allowed(&stat(1, 1), "40-41"), None);
+}
+
+#[test]
 fn remote_section_reads_cores_quota_load_and_idle() {
     let section = "\ncores 20\nonline 20\nload 3.50 2.00 1.00 2/900 4242\n\
         cpu  1000 0 0 9000 0 0 0 0 0 0\ncpu  1100 0 0 9300 0 0 0 0 0 0\nquota max 100000\nquota \n";

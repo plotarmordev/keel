@@ -297,7 +297,7 @@ pub(crate) fn runs_nice(request: CpuRequest, gpu: GpuMode, priority: Priority) -
     !request.is_none() && gpu == GpuMode::None && priority != Priority::P0
 }
 
-/// Cumulative kernel CPU ticks across all cores. Both counters may wrap.
+/// Cumulative kernel CPU ticks across a set of cores. Both counters may wrap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ticks {
     idle: u32,
@@ -313,11 +313,15 @@ impl Ticks {
         (idle + busy > 0.0 && idle.max(busy) < f64::from(1u32 << 31)).then(|| idle / (idle + busy))
     }
 
-    /// The aggregate `cpu` line of `/proc/stat`: user nice system idle iowait irq softirq steal.
-    /// The guest fields after it are already part of user time.
+    /// The aggregate `cpu` line of `/proc/stat`.
     fn parse(line: &str) -> Option<Self> {
-        let fields = line
-            .strip_prefix("cpu ")?
+        Self::parse_fields(line.strip_prefix("cpu ")?)
+    }
+
+    /// user nice system idle iowait irq softirq steal. The guest fields after them are already
+    /// part of user time.
+    fn parse_fields(fields: &str) -> Option<Self> {
+        let fields = fields
             .split_whitespace()
             .take(8)
             .map(|n| n.parse::<u64>().ok())
@@ -330,9 +334,37 @@ impl Ticks {
         })
     }
 
-    /// Per-core counters: macOS serves the host-wide total from a rate-limited cache.
+    /// The `cpuN` lines of `/proc/stat` for the CPUs in `allowed` (`0-3,8`), and how many those
+    /// are. A job pinned to busy CPUs gains nothing from idle ones it may not use.
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn parse_allowed(stat: &str, allowed: &str) -> Option<(Self, u32)> {
+        let may_use = |cpu: u32| {
+            allowed.trim().split(',').any(|range| {
+                let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+                matches!((lo.parse(), hi.parse()), (Ok(lo), Ok(hi)) if (lo..=hi).contains(&cpu))
+            })
+        };
+        let (mut sum, mut cpus) = (Self { idle: 0, busy: 0 }, 0);
+        for line in stat.lines() {
+            let Some((cpu, fields)) = line.strip_prefix("cpu").and_then(|l| l.split_once(' '))
+            else {
+                continue;
+            };
+            if cpu.parse().is_ok_and(may_use) {
+                let ticks = Self::parse_fields(fields)?;
+                sum.idle = sum.idle.wrapping_add(ticks.idle);
+                sum.busy = sum.busy.wrapping_add(ticks.busy);
+                cpus += 1;
+            }
+        }
+        (cpus > 0).then_some((sum, cpus))
+    }
+
+    /// Counters of the CPUs this process may use, and how many those are.
+    ///
+    /// Read per core: macOS serves the host-wide total from a rate-limited cache.
     #[cfg(target_os = "macos")]
-    fn now() -> Option<Self> {
+    fn now() -> Option<(Self, u32)> {
         let (mut cpus, mut len) = (0, 0);
         let mut info: libc::processor_info_array_t = std::ptr::null_mut();
         let result = crate::memory::with_mach_host(|host| unsafe {
@@ -360,12 +392,15 @@ impl Ticks {
             }
         }
         crate::memory::free_mach_array(info, len);
-        Some(ticks)
+        Some((ticks, cpus))
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn now() -> Option<Self> {
-        Self::parse(std::fs::read_to_string("/proc/stat").ok()?.lines().next()?)
+    fn now() -> Option<(Self, u32)> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let mut lines = status.lines();
+        let allowed = lines.find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+        Self::parse_allowed(&std::fs::read_to_string("/proc/stat").ok()?, allowed)
     }
 }
 
@@ -410,24 +445,21 @@ impl LocalMeter {
             Some((at, _, _, reading)) if at.elapsed() < MIN_SAMPLE => return Some(reading),
             Some((at, stamp, ticks, _)) if at.elapsed() < MAX_SAMPLE => (stamp, Some(ticks)),
             _ => {
-                let first = (Utc::now().timestamp(), Ticks::now());
+                let first = (Utc::now().timestamp(), Ticks::now().map(|(t, _)| t));
                 std::thread::sleep(MIN_SAMPLE);
                 first
             }
         };
         let (at, stamp, after) = (Instant::now(), Utc::now().timestamp(), Ticks::now());
-        // Ticks cover every online core, even when this process may use only some of them.
-        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f64;
         let reading = CpuReading {
             cores: local_cores()?,
             idle: before
                 .zip(after)
-                .and_then(|(t0, t1)| t1.idle_share(t0))
-                .map(|share| share * online),
+                .and_then(|(t0, (t1, cpus))| Some(t1.idle_share(t0)? * f64::from(cpus))),
             load_1m: local_load(),
             sampled_at,
         };
-        self.last = after.map(|ticks| (at, stamp, ticks, reading));
+        self.last = after.map(|(ticks, _)| (at, stamp, ticks, reading));
         Some(reading)
     }
 }
@@ -740,6 +772,7 @@ impl CpuClaim {
         };
         let now = Utc::now().timestamp();
         if queued {
+            self.resize(&needs)?;
             return needs.iter().try_for_each(|need| self.verify(need, now));
         }
         // The outer lease ends only after this one, so waiting for cores beside it could hang.
@@ -772,20 +805,15 @@ impl CpuClaim {
         }
         self.blocked_since = None;
         let needs = self.needs(cfg, targets, spec.cpu, check_load)?;
-        let in_line = self.tickets.len() == needs.len()
-            && self
-                .tickets
-                .iter()
-                .zip(&needs)
-                .all(|(t, need)| t.meta.cpu == CpuRequest::Cores(need.want));
-        if !in_line {
-            self.withdraw();
+        if self.tickets.is_empty() {
             for need in &needs {
                 if let Err(e) = self.enter(cfg, need, spec, auto_place) {
                     self.withdraw();
                     return Err(Denied::Wait(format!("CPU queue: {e}")));
                 }
             }
+        } else {
+            self.resize(&needs)?;
         }
         // Grants on a host are decided and recorded under its CPU register lock.
         let _registers = lock_registers(&self.layouts).map_err(Denied::Wait)?;
@@ -796,6 +824,28 @@ impl CpuClaim {
             t.rewrite(&t.meta)
         });
         granted.map_err(|e| {
+            self.withdraw();
+            Denied::Wait(format!("CPU queue: {e}"))
+        })
+    }
+
+    /// Bring queued tickets to the sizes just resolved: `all` follows the host's capacity, or it
+    /// could wait forever for cores that are gone. A ticket keeps its file, so also its place.
+    fn resize(&mut self, needs: &[Need<'_>]) -> Result<(), Denied> {
+        let mut pairs = self.tickets.iter().zip(needs);
+        if pairs.all(|(t, need)| t.meta.cpu == CpuRequest::Cores(need.want)) {
+            return Ok(());
+        }
+        let _registers = lock_registers(&self.layouts).map_err(Denied::Wait)?;
+        let resized = self
+            .tickets
+            .iter_mut()
+            .zip(needs)
+            .try_for_each(|(t, need)| {
+                t.meta.cpu = CpuRequest::Cores(need.want);
+                t.rewrite(&t.meta)
+            });
+        resized.map_err(|e| {
             self.withdraw();
             Denied::Wait(format!("CPU queue: {e}"))
         })
@@ -882,8 +932,10 @@ impl CpuClaim {
         ensure_subdir(&host.state_dir, group, "cpu", 0o2775, true)?;
         let mut layout = ensure_target_layout(&host.state_dir, group, "cpu")?;
         layout.target = need.target.to_string();
+        // Tickets are group-readable, and a command line may hold secrets.
         let spec = TicketSpec {
             cpu: CpuRequest::Cores(need.want),
+            cmd: &[],
             ..*spec
         };
         let layouts = std::slice::from_ref(&layout);
