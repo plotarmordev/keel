@@ -156,6 +156,42 @@ fn stale_gap_restarts_cooldown_and_log_rotates() {
 }
 
 #[test]
+fn pressure_during_probe_cannot_use_pre_spike_sample_for_recovery() {
+    let mut guard = Guard::default();
+    guard.accept_signal(Signal {
+        at_ms: 10_500,
+        hold: Hold::Pressure,
+    });
+    guard.observe(normal(10, 32.0, 25.0), 9.0, 5);
+    guard.observe(normal(15, 32.0, 25.0), 9.0, 5);
+    assert!(guard.fresh(15).is_err());
+    guard.observe(normal(20, 32.0, 25.0), 9.0, 5);
+    assert!(guard.fresh(20).is_ok());
+}
+
+#[test]
+fn live_pressure_uses_strictest_sibling_floor_and_drop_scales_with_host() {
+    let mut cfg = KeelConfig::default();
+    cfg.nodes.push(NodeConfig {
+        min_free_ram_pct: Some(40.0),
+        ..Default::default()
+    });
+    for total in [16.0, 32.0, 128.0, 275.0] {
+        let floor = host_floor(&cfg, &cfg.nodes[0], total);
+        let mut guard = Guard::default();
+        assert_eq!(
+            guard.trigger(normal(0, total, total * 0.35), floor),
+            Some(Hold::Headroom)
+        );
+        guard.observe(normal(0, total, total * 0.8), floor, 60);
+        assert_eq!(
+            guard.observe(normal(5, total, total * 0.67), floor, 60),
+            Some(Hold::SharpDrop)
+        );
+    }
+}
+
+#[test]
 fn pressure_seen_only_by_an_admission_still_latches() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = KeelConfig {

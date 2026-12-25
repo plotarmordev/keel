@@ -145,6 +145,7 @@ impl Rig {
             targets: self.candidates(),
             auto_place: true,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             priority: Priority::P1,
             max_secs: 60,
@@ -249,6 +250,93 @@ fn placement_resolution_filters_by_kind_and_remote_and_keeps_explicit_targets_un
             .unwrap(),
         (vec!["node-a".into()], false)
     );
+}
+
+#[test]
+fn replay_uses_only_remaining_canonical_candidates() {
+    let mut rig = rig();
+    rig.cfg.nodes[0].aliases.push("node-c".into());
+    rig.cfg
+        .groups
+        .insert("node-c".into(), vec!["node-a".into()]);
+    let placed = rig
+        .cfg
+        .resolve_placement(Some("removed,node-c"), None, None, true, true)
+        .unwrap();
+    assert_eq!(placed.0, ["node-c"]);
+    assert_eq!(
+        rig.cfg
+            .node_by_lock_target(&placed.0[0])
+            .unwrap()
+            .ssh_host
+            .as_deref(),
+        Some("host-c")
+    );
+    assert!(rig
+        .cfg
+        .resolve_placement(Some("removed"), None, None, false, true)
+        .is_err());
+}
+
+#[test]
+fn auto_skips_broken_lock_tree_and_impossible_remote_without_losing_alignment() {
+    let mut rig = rig();
+    rig.telemetry(&[
+        ("node-a", 120.0, false),
+        ("node-b", 100.0, false),
+        ("node-c", 80.0, false),
+    ]);
+    let root = rig.cfg.effective_lock_dir();
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("node-a"), "not a directory").unwrap();
+    rig.cfg.nodes[2].ram_total_gb = Some(8.0);
+    let out = rig.out("placed");
+    let mut opts = rig.run_opts(&out, "", 3);
+    opts.ram_gb = 10.0;
+    assert_eq!(run_lease(&rig.cfg, &opts).unwrap(), 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "node-c host-c");
+    opts.targets = vec!["node-b".into()];
+    assert!(run_lease(&rig.cfg, &opts)
+        .unwrap_err()
+        .contains("can never fit"));
+    assert!(list_queue(&rig.cfg).unwrap().is_empty());
+}
+
+#[test]
+fn preflight_requires_the_configured_window_and_its_own_deadline() {
+    let rig = rig();
+    rig.telemetry(&[("node-b", 90.0, false)]);
+    let mut state = keel::telemetry::load_fresh_state(&rig.cfg, 30).unwrap();
+    let window = rig.cfg.nodes[2].pause_window_file.clone().unwrap();
+    let check = |s: &KeelState| {
+        keel::queue::preflight_check(
+            &rig.cfg,
+            &["node-b".into()],
+            0.0,
+            GpuMode::Exclusive,
+            Some(s),
+        )
+    };
+    state.pause_windows.insert("other".into(), "open".into());
+    state
+        .pause_window_until
+        .insert("other".into(), state.timestamp_epoch + 600);
+    assert!(check(&state).is_err());
+    state.pause_windows.insert(window.clone(), "none".into());
+    assert!(check(&state).is_err());
+    state.pause_windows.insert(window.clone(), "open".into());
+    assert!(check(&state).is_err());
+    state
+        .pause_window_until
+        .insert(window, state.timestamp_epoch + 600);
+    assert!(check(&state).is_ok());
+    state.timestamp_epoch += 20;
+    fs::write(
+        rig.cfg.state_json_path(),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    assert!(keel::telemetry::load_fresh_state(&rig.cfg, 30).is_none());
 }
 
 #[test]
@@ -402,6 +490,7 @@ fn restarted_durable_auto_job_still_waits_on_every_candidate_and_takes_the_first
             targets: rig.candidates(),
             auto_place: true,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             priority: Priority::P2,
             max_secs: 60,

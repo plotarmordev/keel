@@ -2,6 +2,7 @@ use crate::config::{
     is_safe_gpu_selector, is_safe_ssh_host_token, mask_caller_label, KeelConfig, MetricKeyConfig,
     NodeConfig, NodeKind, ServiceConfig,
 };
+use crate::cpu::{self, CpuSnapshot};
 use crate::gateway::GatewayStats;
 use crate::scheduler::GpuMode;
 use crate::thermal::{self, ThermalLevel, ThermalStatus};
@@ -112,6 +113,9 @@ pub struct NodeSnapshot {
     /// Set only when multiple configured nodes share one physical host (avoids double-counting RAM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_group: Option<String>,
+    /// Core budget of the node's host (nodes in one `host_group` report the same cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuSnapshot>,
     pub metal_alloc_gb: Option<f64>,
     pub compute_apps: Vec<ComputeApp>,
     pub external_manual_busy: bool,
@@ -323,18 +327,19 @@ pub fn proc_birth(pid: u32) -> String {
 /// visible, and treats `kill(pid, 0) == EPERM` as alive so Linux `hidepid=invisible` does not
 /// falsely discard another user's live lease entry.
 pub fn is_lease_pid_alive(pid: u32, expected_birth: &str) -> bool {
-    if pid <= 1 || expected_birth.is_empty() {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return false;
     }
-    let cur = proc_birth(pid);
-    if !cur.is_empty() {
-        return cur == expected_birth;
+    // EPERM proves only that some process has this PID; its birth must still match.
+    if unsafe { libc::kill(pid as i32, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+    {
+        return false;
     }
-    if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    } else {
-        false
-    }
+    // A failed ps probe is not proof of death. Keep the reservation until
+    // the kernel reports ESRCH or we can prove that the PID was reused.
+    expected_birth.is_empty()
+        || proc_identity(pid).is_none_or(|(_, _, birth)| birth == expected_birth)
 }
 
 /// Tri-state flock probe: `Some(true)` locked, `Some(false)` free, `None` unreadable/unknown.
@@ -358,7 +363,21 @@ pub fn read_live_lease_entries(lock_root: &Path, target: &str) -> Vec<ActiveLeas
     serde_json::from_str::<Vec<ActiveLeaseEntry>>(&raw)
         .unwrap_or_default()
         .into_iter()
-        .filter(|e| is_lease_pid_alive(e.pid, &e.birth))
+        .filter_map(|mut e| {
+            if !is_lease_pid_alive(e.pid, &e.birth) {
+                // A setsid child may outlive its supervisor. Never attribute a
+                // recycled supervisor PID to the surviving lease.
+                let pid = e.child_pid?;
+                let birth = e.child_birth.take()?;
+                if !is_lease_pid_alive(pid, &birth) {
+                    return None;
+                }
+                e.pid = pid;
+                e.birth = birth;
+                e.child_pid = None;
+            }
+            Some(e)
+        })
         .collect()
 }
 
@@ -386,9 +405,18 @@ pub fn read_lock_holders(
             continue;
         }
 
-        let holder = fs::read_to_string(tdir.join("state/holder.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let holder = locked
+            .then(|| fs::read_to_string(tdir.join("state/holder.json")).ok())
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|v| {
+                v.get("ticket")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|ticket| {
+                        crate::queue::is_valid_ticket_filename(ticket)
+                            && probe_file_flocked(&tdir.join("tickets").join(ticket)) == Some(true)
+                    })
+            });
         let mut active_pids = Vec::new();
         let mut push_pid = |p: u32| {
             if p > 1 && !active_pids.contains(&p) {
@@ -515,48 +543,52 @@ fn count_live_tickets(tickets_dir: &Path) -> Option<usize> {
     Some(n)
 }
 
+/// RAM macOS can hand out without compressing or swapping: free pages, file cache, and purgeable
+/// memory. `free` excludes speculative pages, which are file cache already.
+///
+/// Added up directly. Subtracting anonymous, wired and compressed pages from the total counted
+/// some pages twice, which hid 15 GB of a busy 275 GB Mac and held jobs back for no reason.
+pub(crate) fn mac_available_bytes(
+    free: u64,
+    file_backed: u64,
+    purgeable: u64,
+    page_size: u64,
+    total_bytes: u64,
+) -> u64 {
+    free.saturating_add(file_backed)
+        .saturating_add(purgeable)
+        .saturating_mul(page_size)
+        .min(total_bytes)
+}
+
+/// `(used, available)` RAM in GB from `vm_stat` output; `None` unless every counter is present.
 pub fn parse_mac_vm_stat(vm_stat_out: &str, total_bytes: u64) -> Option<(f64, f64)> {
-    if vm_stat_out.trim().is_empty() || total_bytes == 0 {
+    if total_bytes == 0 {
         return None;
     }
-    let mut page_size: u64 = 16384;
-    let mut vals: HashMap<String, u64> = HashMap::new();
-    for line in vm_stat_out.lines() {
-        if let Some(idx) = line.find("page size of ") {
-            if let Some(ps) = line[idx + 13..]
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-            {
-                page_size = ps;
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if let Ok(n) = v.trim().trim_end_matches('.').parse::<u64>() {
-                vals.insert(k.trim().to_string(), n);
-            }
-        }
-    }
-    if vals.is_empty() {
-        return None;
-    }
-    let get = |k: &str| *vals.get(k).unwrap_or(&0);
-    let anon = get("Anonymous pages");
-    let used_pages = if anon > 0 {
-        anon.saturating_sub(get("Pages purgeable"))
-            .saturating_add(get("Pages wired down"))
-            .saturating_add(get("Pages occupied by compressor"))
-    } else {
-        get("Pages active")
-            .saturating_add(get("Pages wired down"))
-            .saturating_add(get("Pages occupied by compressor"))
+    let page_size = vm_stat_out
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |key: &str| -> Option<u64> {
+        vm_stat_out.lines().find_map(|line| {
+            let (name, count) = line.split_once(':')?;
+            (name.trim() == key)
+                .then(|| count.trim().trim_end_matches('.').parse().ok())
+                .flatten()
+        })
     };
-    let used_bytes = used_pages.saturating_mul(page_size).min(total_bytes);
-    Some((
-        bytes_to_gb(used_bytes),
-        bytes_to_gb(total_bytes.saturating_sub(used_bytes)),
-    ))
+    let available = mac_available_bytes(
+        pages("Pages free")?,
+        pages("File-backed pages")?,
+        pages("Pages purgeable")?,
+        page_size,
+        total_bytes,
+    );
+    Some((bytes_to_gb(total_bytes - available), bytes_to_gb(available)))
 }
 
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
@@ -581,7 +613,7 @@ pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
 }
 
 pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
-    let (mut total, mut avail, mut free) = (0u64, 0u64, 0u64);
+    let (mut total, mut avail, mut free) = (0u64, None, 0u64);
     for line in meminfo.lines() {
         let mut p = line.split_whitespace();
         let (Some(k), Some(v)) = (p.next(), p.next().and_then(|s| s.parse::<u64>().ok())) else {
@@ -589,7 +621,7 @@ pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
         };
         match k {
             "MemTotal:" => total = v,
-            "MemAvailable:" => avail = v,
+            "MemAvailable:" => avail = Some(v),
             "MemFree:" => free = v,
             _ => {}
         }
@@ -597,8 +629,9 @@ pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
     if total == 0 {
         return None;
     }
-    if avail == 0 {
-        avail = free;
+    let avail = avail.unwrap_or(free);
+    if avail > total {
+        return None;
     }
     Some((
         kib_to_gb(total),
@@ -701,8 +734,21 @@ pub fn linux_nvidia_remote_probe_cmd(gpu_selector: Option<&str>) -> String {
         .map(|s| format!(" -i {s}"))
         .unwrap_or_default();
     format!(
-        r#"nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true; echo "@@APPS@@"; apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true); printf "%s\n" "$apps"; echo "@@CGROUPS@@"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo"#
+        r#"gpu=$(nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null) && apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null) || {{ gpu=""; apps=""; }}; printf "%s\n@@APPS@@\n%s\n@@CGROUPS@@\n" "$gpu" "$apps"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo; {}"#,
+        cpu::REMOTE_PROBE
     )
+}
+
+/// An empty app list only proves idleness after both queries completed.
+pub(crate) fn complete_gpu_probe(csv: &str) -> bool {
+    !csv.trim().is_empty() && csv.lines().filter(|s| !s.trim().is_empty()).all(|row| {
+        let mut fields = row.split(',').map(str::trim).skip(4);
+        match (fields.next(), fields.next()) {
+            (Some("[N/A]"), Some("[N/A]")) | (Some("N/A"), Some("N/A")) => true,
+            (Some(used), Some(total)) => matches!((parse_nvidia_mib_field(used), parse_nvidia_mib_field(total)), (Some(u), Some(t)) if t > 0 && u <= t),
+            _ => false,
+        }
+    })
 }
 
 /// Strictly single-quote-free Linux NVIDIA remote preflight snippet (GPU VRAM + compute apps, optionally `-i`).
@@ -1087,7 +1133,7 @@ fn detect_mac_external_gpu_apps_impl(
 
     let mut apps = Vec::new();
     let my_pid = std::process::id();
-    for (pid, _, pgid, rss_kib, args) in rows {
+    for &(pid, _, pgid, rss_kib, ref args) in &rows {
         if pid == my_pid || resident_patterns.iter().any(|p| args.contains(p)) {
             continue;
         }
@@ -1098,16 +1144,15 @@ fn detect_mac_external_gpu_apps_impl(
         {
             continue;
         }
-        let short = args
-            .split_whitespace()
-            .next()
-            .unwrap_or("gpu-proc")
-            .rsplit('/')
-            .next()
-            .unwrap_or("gpu-proc")
-            .to_string();
+        let short = command_name(args).to_string();
         let is_leased = lease.is_some()
             && (leased_pids.contains(&pid) || (pgid > 1 && leased_pids.contains(&pgid)));
+        // Leased rows keep their attribution. An unleased row only counts as external when its
+        // own command line is local GPU work, not Keel itself, a remote client or a reference to
+        // work that runs elsewhere.
+        if !is_leased && runs_only_remote_work(pid, args, &low, gpu_hints, has_ppid, &rows) {
+            continue;
+        }
         let attribution = if is_leased {
             lease
                 .map(|l| l.owner.clone())
@@ -1151,6 +1196,222 @@ fn detect_mac_external_gpu_apps_impl(
         }
     }
     (apps, None)
+}
+
+/// One `ps -axo pid,ppid,pgid,rss,args` row.
+type PsRow = (u32, u32, u32, u64, String);
+
+/// argv[0] names of the Keel CLI itself (`fleet` is its legacy symlink alias). Keel only
+/// supervises — local jobs run under its lease, remote jobs elsewhere — so an unleased Keel
+/// process is never an external GPU workload.
+const KEEL_CLI_NAMES: &[&str] = &["keel", "fleet"];
+/// Remote-shell and file-transfer clients: their command line only names remote commands or paths.
+const REMOTE_CLIENT_NAMES: &[&str] = &["ssh", "scp", "sftp", "rsync"];
+/// Shells whose `-c` argument is a command line.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh",
+];
+/// Wrappers that pass the rest of the command line through to the program they start.
+const PASS_THROUGH_NAMES: &[&str] = &[
+    "env",
+    "nohup",
+    "nice",
+    "sudo",
+    "time",
+    "exec",
+    "command",
+    "builtin",
+    "noglob",
+    "caffeinate",
+    "setsid",
+];
+/// Agent CLIs that only run GPU work through the child commands they start.
+const AGENT_NAMES: &[&str] = &["omp", "claude", "codex", "agy"];
+/// Shell control operators and reserved words after which the next word starts a new command.
+const COMMAND_SEPARATORS: &[&str] = &[
+    "&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "{", "}", "!", "if", "then", "elif", "else",
+    "while", "until", "for", "do", "done", "case", "esac", "fi",
+];
+
+fn is_keel_or_remote_client(name: &str) -> bool {
+    KEEL_CLI_NAMES.contains(&name) || REMOTE_CLIENT_NAMES.contains(&name)
+}
+
+/// Basename of the first word of a `ps` command line.
+fn command_name(args: &str) -> &str {
+    args.split_whitespace()
+        .next()
+        .unwrap_or("gpu-proc")
+        .rsplit('/')
+        .next()
+        .unwrap_or("gpu-proc")
+}
+
+fn is_launcher(name: &str) -> bool {
+    SHELL_NAMES.contains(&name) || PASS_THROUGH_NAMES.contains(&name) || AGENT_NAMES.contains(&name)
+}
+
+/// Whether an unleased row that matches a GPU hint still runs nothing on the local GPU: it is
+/// Keel, a remote client or an agent CLI itself (each only starts other processes, which are
+/// judged on their own rows), every hint sits inside a Keel or remote-client command line
+/// embedded in its arguments, or it is a shell or wrapper whose live descendants are only those.
+fn runs_only_remote_work(
+    pid: u32,
+    args: &str,
+    low: &str,
+    gpu_hints: &[String],
+    has_ppid: bool,
+    rows: &[PsRow],
+) -> bool {
+    let name = command_name(args);
+    if is_keel_or_remote_client(name) || AGENT_NAMES.contains(&name) {
+        return true;
+    }
+    // Blank out the embedded Keel / remote-client command lines and look for a surviving hint.
+    let mut masked = low.as_bytes().to_vec();
+    for (start, end) in remote_command_spans(args) {
+        masked[start..end].fill(b' ');
+    }
+    let hint_survives = gpu_hints.iter().any(|h| {
+        let h = h.to_ascii_lowercase();
+        h.is_empty() || masked.windows(h.len()).any(|w| w == h.as_bytes())
+    });
+    !hint_survives || (has_ppid && launcher_runs_only_remote_work(pid, args, rows))
+}
+
+/// Byte spans of a flat `ps` command line (`ps -o args=`) that are Keel or remote-client
+/// command lines.
+///
+/// `ps` joins arguments with single spaces, so quoting is lost and the line is traced word by
+/// word: a command starts at the first word, after a shell separator, after a launcher's `--`
+/// or after a shell's `-c`, skipping `NAME=value` prefixes and pass-through wrappers. A Keel or
+/// remote-client command then extends to the next separator. Words behind a separator that was
+/// quoted on the remote side (`ssh host 'cd x && serve --gpu 0'`) stay outside every span.
+fn remote_command_spans(args: &str) -> Vec<(usize, usize)> {
+    let mut words: Vec<(usize, usize)> = Vec::new(); // [start, end) of each word
+    let mut start = None;
+    for (i, ch) in args.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                words.push((s, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        words.push((s, args.len()));
+    }
+    let word = |k: usize| &args[words[k].0..words[k].1];
+
+    let mut spans = Vec::new();
+    let mut k = 0; // first word of the command being traced
+    while k < words.len() {
+        let first = k;
+        k = command_word(args, &words, k);
+        if k >= words.len() {
+            break;
+        }
+        let name = command_name(word(k));
+        if is_keel_or_remote_client(name) {
+            let end = (k + 1..words.len())
+                .find(|&j| COMMAND_SEPARATORS.contains(&word(j)))
+                .unwrap_or(words.len());
+            let stop = if end < words.len() {
+                words[end].0
+            } else {
+                args.len()
+            };
+            spans.push((words[first].0, stop));
+            k = end + 1;
+            continue;
+        }
+        let is_boundary = |j: usize| {
+            COMMAND_SEPARATORS.contains(&word(j))
+                || (is_launcher(name) && word(j) == "--")
+                || (SHELL_NAMES.contains(&name) && is_shell_command_flag(word(j)))
+        };
+        let Some(next) = (k + 1..words.len()).find(|&j| is_boundary(j)) else {
+            break;
+        };
+        k = next + 1;
+    }
+    spans
+}
+
+/// Index of the word commanding the command that starts at `k`, behind `NAME=value` prefixes
+/// and pass-through wrappers together with their options.
+fn command_word(args: &str, words: &[(usize, usize)], mut k: usize) -> usize {
+    let word = |k: usize| &args[words[k].0..words[k].1];
+    while k < words.len() {
+        if is_env_assignment(word(k)) {
+            k += 1;
+        } else if PASS_THROUGH_NAMES.contains(&command_name(word(k))) {
+            k += 1;
+            while k < words.len() && word(k).starts_with('-') && word(k) != "--" {
+                k += 1;
+            }
+            if k < words.len() && word(k) == "--" {
+                k += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+/// `NAME=value` prefix of a command.
+fn is_env_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            let mut bytes = name.bytes();
+            matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        None => false,
+    }
+}
+
+/// A shell's command-line flag, also clustered with others (`bash -lc`).
+fn is_shell_command_flag(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.starts_with('-')
+            && flags.contains('c')
+            && flags.bytes().all(|b| b.is_ascii_alphabetic())
+    })
+}
+
+/// Whether a launcher (shell, wrapper or agent CLI) is running nothing but remote work right
+/// now: every live descendant is a Keel process, a remote client or another such launcher, with
+/// at least one Keel or remote client among them. Settles hint text that `ps` flattened behind
+/// a quoted `&&`.
+fn launcher_runs_only_remote_work(pid: u32, args: &str, rows: &[PsRow]) -> bool {
+    if !is_launcher(command_name(args)) {
+        return false;
+    }
+    let mut pending = vec![pid];
+    let mut seen: HashSet<u32> = [pid].into_iter().collect();
+    let mut saw_remote = false;
+    while let Some(parent) = pending.pop() {
+        for &(child, child_ppid, _, _, ref child_args) in rows {
+            if child_ppid != parent || !seen.insert(child) {
+                continue;
+            }
+            let name = command_name(child_args);
+            let is_keel = KEEL_CLI_NAMES.contains(&name);
+            if REMOTE_CLIENT_NAMES.contains(&name) {
+                saw_remote = true;
+            } else if is_keel || is_launcher(name) {
+                // Keel only supervises, so keep walking into whatever it or a launcher started.
+                saw_remote |= is_keel;
+                pending.push(child);
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_remote
 }
 
 async fn http_get_text(
@@ -1362,10 +1623,8 @@ pub fn probe_mac_hardware_inline(
         node_cfg.resident_baseline_gb,
         any_service_running,
     );
-    let effective_total = node_cfg
-        .ram_total_gb
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or(ram_total_gb);
+    let effective_total =
+        ram_total_gb.map(|total| total.min(node_cfg.ram_total_gb.unwrap_or(total)));
     let effective_avail = match (ram_available_gb, effective_total) {
         (Some(a), Some(t)) => Some(a.min(t)),
         (a, _) => a,
@@ -1387,6 +1646,7 @@ pub fn probe_mac_hardware_inline(
         gpu_vram_total_gb: None,
         gpu_index: node_cfg.gpu_index,
         host_group: None,
+        cpu: None,
         metal_alloc_gb: metal_alloc.map(|g| (g * 100.0).round() / 100.0),
         compute_apps: apps,
         external_manual_busy: ext_reason.is_some(),
@@ -1423,7 +1683,7 @@ pub fn probe_linux_hardware_inline(
     let apps_args = nvidia_smi_apps_args(node_cfg);
     let gpu_out = run_checked("nvidia-smi", &gpu_args);
     let apps_out = run_checked("nvidia-smi", &apps_args);
-    let gpu_probe_ok = gpu_out.is_some();
+    let gpu_probe_ok = gpu_out.as_deref().is_some_and(complete_gpu_probe);
     let apps_probe_ok = apps_out.is_some();
     let gpu_csv = gpu_out.unwrap_or_default();
     let apps_csv = apps_out.unwrap_or_default();
@@ -1491,21 +1751,18 @@ pub fn probe_linux_hardware_inline(
     let adjusted_ram = apply_ram_total_override(probed_ram, node_cfg.ram_total_gb);
     let gpu_selector = node_cfg.gpu_selector();
     let apps_failed_on_nvidia = gpu_probe_ok && !apps_probe_ok;
-    let reachable = if gpu_selector.is_some() {
-        gpu_probe_ok
-            && apps_probe_ok
-            && (gpu.util_pct.is_some() || gpu.mem_used_mib.is_some() || gpu.mem_total_mib.is_some())
-    } else {
-        !apps_failed_on_nvidia && (mem.is_some() || gpu.util_pct.is_some())
-    };
-    let notes = if reachable {
+    let gpu_ready = gpu_probe_ok && apps_probe_ok;
+    let reachable = gpu_ready || (gpu_selector.is_none() && mem.is_some());
+    let ext_reason =
+        ext_reason.or_else(|| (!gpu_ready).then(|| "GPU preflight unavailable".into()));
+    let notes = if gpu_ready {
         vec![]
     } else if let Some(sel) = gpu_selector {
         vec![format!("nvidia-smi probe failed for GPU {sel}")]
     } else if apps_failed_on_nvidia {
         vec!["nvidia-smi compute-app probe failed".into()]
     } else {
-        vec!["local /proc/meminfo & nvidia-smi probe failed".into()]
+        vec!["local nvidia-smi probe failed".into()]
     };
     NodeSnapshot {
         name: node_cfg.name.clone(),
@@ -1527,6 +1784,7 @@ pub fn probe_linux_hardware_inline(
             .map(|m| (mib_to_gb(m) * 100.0).round() / 100.0),
         gpu_index: node_cfg.gpu_index,
         host_group: None,
+        cpu: None,
         metal_alloc_gb: None,
         external_manual_busy: ext_reason.is_some(),
         external_manual_reason: ext_reason,
@@ -1545,7 +1803,8 @@ pub fn apply_ram_total_override(
     let (probed_total, probed_avail) = probed?;
     let total = cfg_total_gb
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(probed_total);
+        .unwrap_or(probed_total)
+        .min(probed_total);
     Some((total, probed_avail.min(total)))
 }
 
@@ -1899,6 +2158,7 @@ async fn probe_ssh_entry_group(
         ]);
     }
     ssh_args.extend(["--".into(), jump_host.into(), "bash".into(), "-s".into()]);
+    let probed_at = Utc::now().timestamp();
     let spawn_res = tokio::process::Command::new("/usr/bin/ssh")
         .args(&ssh_args)
         .stdin(std::process::Stdio::piped())
@@ -1957,6 +2217,7 @@ async fn probe_ssh_entry_group(
                     gpu_vram_total_gb: None,
                     gpu_index: n.gpu_index,
                     host_group,
+                    cpu: None,
                     metal_alloc_gb: None,
                     compute_apps: vec![],
                     external_manual_busy: false,
@@ -1999,15 +2260,13 @@ async fn probe_ssh_entry_group(
             .get(&format!("node_{idx}"))
             .map(String::as_str)
             .unwrap_or("");
+        let (body, cpu_s) = body.split_once("@@CPU@@").unwrap_or((body, ""));
         let (gpu_s, apps_s, cg_s, mem_s) = split_peer_probe(body);
         let mem = parse_proc_meminfo(mem_s);
         let gpu = parse_nvidia_gpu_csv_full(gpu_s);
         let gpu_selector = n.gpu_selector();
-        let reachable = if gpu_selector.is_some() {
-            gpu.util_pct.is_some() || gpu.mem_used_mib.is_some() || gpu.mem_total_mib.is_some()
-        } else {
-            mem.is_some() || gpu.util_pct.is_some()
-        };
+        let gpu_ready = body.contains("@@CGROUPS@@") && complete_gpu_probe(gpu_s);
+        let reachable = gpu_ready || (gpu_selector.is_none() && mem.is_some());
         let lease = leases.get(&n.lock_target);
         let win_open = n
             .pause_window_file
@@ -2025,7 +2284,8 @@ async fn probe_ssh_entry_group(
             gpu.mem_total_mib,
             lease,
             win_open,
-        );
+        )
+        .or_else(|| (!gpu_ready).then(|| "GPU preflight unavailable".into()));
         let hk = host_key_for(n);
         let host_group = (host_counts.get(&hk).copied().unwrap_or(0) > 1).then_some(hk);
         nodes_out.push(NodeSnapshot {
@@ -2048,6 +2308,8 @@ async fn probe_ssh_entry_group(
                 .map(|m| (mib_to_gb(m) * 100.0).round() / 100.0),
             gpu_index: n.gpu_index,
             host_group,
+            cpu: cpu::parse_remote_reading(cpu_s, probed_at)
+                .and_then(|reading| cpu::snapshot(cfg, n, reading)),
             metal_alloc_gb: None,
             external_manual_busy: ext_reason.is_some(),
             external_manual_reason: ext_reason,
@@ -2408,7 +2670,10 @@ pub fn format_status_card(state: &KeelState) -> String {
         "degraded"
     };
     let fmt_ram = |n: &NodeSnapshot| match (n.ram_available_gb, n.ram_total_gb) {
-        (Some(a), Some(t)) => format!("{a:.0}/{t:.0} GB free"),
+        (Some(a), Some(t)) => {
+            let cores = n.cpu.as_ref().map(|c| format!(", {}", c.label()));
+            format!("{a:.0}/{t:.0} GB free{}", cores.unwrap_or_default())
+        }
         _ => "offline".into(),
     };
     let line_primary = state
@@ -2551,8 +2816,13 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         async {
             let mut l_nodes = Vec::with_capacity(local_ncs.len());
             let mut l_svcs = Vec::new();
+            // Measured before the probes below, which are busy themselves.
+            let cores = (!local_ncs.is_empty())
+                .then(|| cpu::LocalMeter::default().read())
+                .flatten();
             for nc in &local_ncs {
                 let (mut ln, ls) = collect_local_node_and_services(cfg, nc, &leases).await;
+                ln.cpu = cores.and_then(|reading| cpu::snapshot(cfg, nc, reading));
                 if shared_local_host {
                     ln.host_group = Some("local".into());
                 }
@@ -2587,7 +2857,7 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         thermal: HashMap::new(),
         nodes,
         services,
-        queue_total: ticket_waiting,
+        queue_total: ticket_waiting + cpu::waiting_without_gpu(cfg),
         worth_it_24h: WorthItSummary::default(),
     };
     if cfg
@@ -2628,7 +2898,9 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
 pub fn load_fresh_state(cfg: &KeelConfig, max_age_secs: i64) -> Option<KeelState> {
     let st: KeelState =
         serde_json::from_str(&fs::read_to_string(cfg.state_json_path()).ok()?).ok()?;
-    ((Utc::now().timestamp() - st.timestamp_epoch).abs() <= max_age_secs).then_some(st)
+    (0..=max_age_secs)
+        .contains(&Utc::now().timestamp().saturating_sub(st.timestamp_epoch))
+        .then_some(st)
 }
 
 pub async fn load_or_collect(

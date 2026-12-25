@@ -148,6 +148,7 @@ fn base_run_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> RunOpti
         targets,
         auto_place: false,
         ram_gb: 0.0,
+        cpu: Default::default(),
         gpu_mode: GpuMode::Exclusive,
         priority: Priority::P1,
         max_secs: 30,
@@ -169,6 +170,7 @@ fn base_enqueue_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> Enq
         targets,
         auto_place: false,
         ram_gb: 0.0,
+        cpu: Default::default(),
         gpu_mode: GpuMode::Exclusive,
         priority: Priority::P1,
         max_secs: 600,
@@ -183,6 +185,184 @@ fn base_enqueue_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> Enq
         keel_bin: None,
         cmd,
     }
+}
+
+#[test]
+fn gang_registers_reject_duplicates_and_preserve_requested_ticket_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = |t| ensure_target_layout(tmp.path(), None, t).unwrap();
+    let spec = TicketSpec {
+        owner: "gang",
+        priority: Priority::P1,
+        ram_gb: 0.0,
+        cpu: Default::default(),
+        gpu_mode: GpuMode::Exclusive,
+        interruptible: false,
+        lease_id: "keel-0000000000000011",
+        cmd: &[],
+        lock_group: None,
+        private_patterns: &[],
+    };
+    assert!(create_gang_tickets(&[layout("gpu-b"), layout("gpu-b")], &spec).is_err());
+    let tickets = create_gang_tickets(&[layout("gpu-b"), layout("gpu-a")], &spec).unwrap();
+    assert_eq!(tickets[0].meta.target, "gpu-b");
+    assert_eq!(tickets[1].meta.target, "gpu-a");
+    assert_eq!(tickets[0].meta.seq, tickets[1].meta.seq);
+}
+
+#[test]
+fn pid_reused_by_another_account_does_not_keep_a_dead_owner_alive() {
+    let out = Command::new("/bin/ps")
+        .args(["-axo", "pid="])
+        .output()
+        .unwrap();
+    // Any process we may not signal; none exists when the tests run as root.
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .find(|&p| {
+            p > 1
+                && unsafe { libc::kill(p as i32, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        })
+    else {
+        return;
+    };
+    assert!(keel::telemetry::is_lease_pid_alive(pid, &proc_birth(pid)));
+    let rec = RemoteScopeRecord {
+        lease_id: "keel-0000000000000099".into(),
+        host: "host".into(),
+        unit: "keel-keel-0000000000000099.scope".into(),
+        targets: vec!["gpu-1".into()],
+        owner: "dead".into(),
+        local_pid: pid,
+        local_birth: "not this process".into(),
+        max_until: i64::MAX,
+        orphaned: false,
+    };
+    assert!(rec.needs_fence_or_reap());
+}
+
+#[test]
+fn duplicate_reservations_cannot_replace_the_original_or_hide_orphan_children() {
+    let (_tmp, cfg) = temp_config();
+    let id = "keel-0000000000000099";
+    let reserve = |ram| {
+        reserve_ram_atomic(
+            &cfg,
+            "gpu-1",
+            id,
+            "original",
+            ram,
+            false,
+            Some((64.0, 60.0)),
+        )
+    };
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(reserve(bad).is_err());
+    }
+    let _guard = reserve(30.0).unwrap();
+    assert!(reserve(1.0).is_err());
+    let mut entries = read_live_lease_entries(&cfg.lock_dir, "gpu-1");
+    assert_eq!(entries[0].ram_gb, 30.0);
+    let pid = std::process::id();
+    assert!(keel::telemetry::is_lease_pid_alive(pid, ""));
+    assert!(!keel::telemetry::is_lease_pid_alive(
+        pid,
+        "not this process"
+    ));
+    entries[0].pid = u32::MAX;
+    entries[0].child_pid = Some(pid);
+    entries[0].child_birth = Some(proc_birth(pid));
+    let state = cfg.lock_dir.join("gpu-1/state");
+    fs::write(
+        state.join("ram-reservations.json"),
+        serde_json::to_vec(&entries).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        state.join("holder.json"),
+        r#"{"gpu_mode":"exclusive","owner":"stale"}"#,
+    )
+    .unwrap();
+    let (active, _) = read_lock_holders(&cfg.lock_dir, &["gpu-1".into()], &[]);
+    assert_eq!(active["gpu-1"].gpu_mode, GpuMode::None);
+    assert_eq!(active["gpu-1"].active_pids, [pid]);
+    assert_eq!(active["gpu-1"].ram_gb, 30.0);
+}
+
+#[test]
+fn mismatched_scope_cannot_release_another_unit_or_be_removed_by_failed_local_spawn() {
+    let (_tmp, cfg) = temp_config();
+    let id = "keel-0000000000000099";
+    let mut rec = RemoteScopeRecord {
+        lease_id: id.into(),
+        host: "gpu-1".into(),
+        unit: "keel-keel-0000000000000001.scope".into(),
+        targets: vec!["gpu-1".into()],
+        owner: "other".into(),
+        local_pid: std::process::id(),
+        local_birth: proc_birth(std::process::id()),
+        max_until: i64::MAX,
+        orphaned: false,
+    };
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1").is_err());
+    assert!(release_lease(&cfg, id).unwrap_err().contains("mismatched"));
+    rec.unit = format!("keel-{id}.scope");
+    rec.local_birth.clear();
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1").is_err());
+    assert!(!rec.needs_fence_or_reap());
+    rec.local_birth = proc_birth(rec.local_pid);
+    rec.max_until = Utc::now().timestamp();
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1")
+        .unwrap()
+        .is_some());
+    let mut opts = base_run_opts(
+        vec!["mac-local".into()],
+        "local",
+        vec!["/missing/keel-test-command".into()],
+    );
+    opts.lease_id = Some(id.into());
+    assert!(run_lease(&cfg, &opts)
+        .unwrap_err()
+        .contains("failed spawning"));
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn slow_start_notice_cannot_extend_a_hard_runtime_limit() {
+    let (tmp, cfg) = temp_config();
+    let marker = tmp.path().join("late");
+    let mut opts = base_run_opts(
+        vec!["gpu-1".into()],
+        "short",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 2; touch \"$1\"".into(),
+            "sh".into(),
+            marker.display().to_string(),
+        ],
+    );
+    opts.max_secs = 1;
+    opts.timeout_secs = u64::MAX;
+    opts.notify = Some("worker:a".into());
+    let hook = |_: &str, subject: &str, _: &str| {
+        if subject.contains("started") {
+            std::thread::sleep(Duration::from_millis(2200));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        keel::queue::run_lease_with_notify_hook(&cfg, &opts, Some(&hook)).unwrap(),
+        EXIT_TIMEOUT
+    );
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -201,6 +381,7 @@ fn mixed_legacy_mode_gang_has_no_cycle() {
             owner: "batch-y",
             priority: Priority::P2,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             interruptible: false,
             lease_id: "keel-0000000000000001",
@@ -219,6 +400,7 @@ fn mixed_legacy_mode_gang_has_no_cycle() {
             owner: "interactive-x",
             priority: Priority::P0,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             interruptible: false,
             lease_id: "keel-0000000000000002",
@@ -375,7 +557,21 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
     let lock_root = cfg.effective_lock_dir();
     ensure_target_layout(lock_root, None, "gpu-1").unwrap();
 
-    // Hold gpu-1 with a short active job so the enqueued job must wait in the unified queue.
+    let wait_until = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Hold gpu-1 until released so the enqueued job must wait in the unified queue.
+    let (held, release) = (tmp.path().join("held"), tmp.path().join("release"));
+    let hold = format!(
+        "touch \"{}\"; until [ -e \"{}\" ]; do sleep 0.05; done",
+        held.display(),
+        release.display()
+    );
     let cfg_h = cfg.clone();
     let holder_thread = std::thread::spawn(move || {
         run_lease(
@@ -383,12 +579,12 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
             &base_run_opts(
                 vec!["gpu-1".into()],
                 "active-holder",
-                vec!["/bin/sleep".into(), "0.5".into()],
+                vec!["/bin/sh".into(), "-c".into(), hold],
             ),
         )
         .unwrap()
     });
-    std::thread::sleep(Duration::from_millis(120));
+    wait_until("the holder to start", &|| held.exists());
 
     let marker = tmp.path().join("enqueued-done.txt");
     let mut enq = base_enqueue_opts(
@@ -418,11 +614,14 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
     })
     .unwrap();
 
-    // Immediately visible in the ONE unified flock queue (no separate pending/ or claims/ dirs).
-    let q = list_queue(&cfg).unwrap();
-    assert!(q.iter().any(|e| e.id == lease_id && e.source == "flock"));
+    // Visible in the ONE unified flock queue (no separate pending/ or claims/ dirs).
+    wait_until("the enqueued job to line up", &|| {
+        let q = list_queue(&cfg).unwrap();
+        q.iter().any(|e| e.id == lease_id && e.source == "flock")
+    });
     assert!(!lock_root.join("claims").exists());
     assert!(!lock_root.join("pending").exists());
+    fs::write(&release, "").unwrap();
 
     assert_eq!(holder_thread.join().unwrap(), 0);
     assert_eq!(waiter_handle.join().unwrap().unwrap(), 0);
@@ -502,6 +701,12 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
         let (tmp, mut cfg) = temp_config();
         let hint = format!("keel_hint_{}", std::process::id());
         cfg.gpu_process_hints = vec![hint.clone()];
+        // The live host may already have resident Metal allocations. Measure
+        // their baseline rather than assuming this fixture owns a 32 GB Mac.
+        cfg.nodes[0].resident_baseline_gb =
+            probe_mac_hardware_inline(&cfg.nodes[0], &[], &cfg.gpu_process_hints, None, false)
+                .metal_alloc_gb
+                .unwrap_or_default();
         let helper = tmp.path().join(&hint);
         fs::write(&helper, "#!/bin/sh\n/bin/sleep \"$1\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -569,8 +774,241 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
             pre.is_err(),
             "unleased Mac process matching gpu_process_hints must trigger external/manual"
         );
-        assert!(pre.unwrap_err().contains("external/manual"));
+        let err = pre.unwrap_err();
+        assert!(
+            err.contains("external/manual") && err.contains(&format!("pid {}", rogue.id())),
+            "{err}"
+        );
     }
+}
+
+/// `ps -axo pid=,ppid=,pgid=,rss=,args=` rows whose GPU hint text belongs to Keel itself, a
+/// remote client or a launcher running one for another node.
+#[test]
+fn mac_external_detection_ignores_keel_and_remote_client_command_lines() {
+    let hints: Vec<String> = [
+        "--gpu",
+        "vllm",
+        "llama-server",
+        "mlx_lm",
+        "ollama",
+        "sglang",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+
+    // Agent wrapper -> `keel run` -> ssh, a `zsh -c` chain of scp/rsync/ssh/keel, wrapped
+    // clients and the `fleet` symlink alias.
+    let remote_only = "\
+9001 1 9001 1048576 /usr/local/bin/omp worker --source /tmp/agent/shell.sh -- KEEL_CONFIG=/x/fleet.toml /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9002 9001 9002 9120 /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9003 9002 9002 4048 ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9004 1 9004 3264 zsh -c scp gpu-node-1:/tmp/a.log /tmp/a.log && rsync -az /tmp/repo/ gpu-node-1:/tmp/repo/ && ssh gpu-node-1 cd /tmp/repo && KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 llama-server --port 8000 && scp gpu-node-1:/tmp/b.log /tmp/b.log\n\
+9005 1 9005 1048576 nohup ssh gpu-node-1 ollama serve\n\
+9006 1 9006 1048576 env KEEL_CONFIG=/x/keel.toml /usr/local/bin/fleet run --node gpu-node-1 --gpu exclusive -- ssh gpu-node-1 sglang serve\n\
+9007 1 9007 1048576 ssh gpu-node-1 sglang serve --port 8000\n";
+    let (apps, reason) = detect(remote_only);
+    assert!(
+        apps.is_empty(),
+        "remote-only rows must not be listed: {apps:?}"
+    );
+    assert!(
+        reason.is_none(),
+        "remote work must not fence the Mac: {reason:?}"
+    );
+
+    // Without a process tree the rows above are still cleared whenever every hint sits inside a
+    // Keel / remote-client command line. The wrapper's hint sits behind a quoted `&&`, so there
+    // it needs its live remote child: with none running it stays flagged.
+    let treeless = "\
+9002 9002 9120 /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 vllm serve\n\
+9003 9002 4048 ssh gpu-node-1 vllm serve\n\
+9004 9004 3264 zsh -c scp gpu-node-1:/tmp/a.log /tmp/a.log && ssh gpu-node-1 cd /tmp/repo && KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node gpu-node-1 --gpu exclusive -- ssh gpu-node-1 llama-server --port 8000\n\
+9007 9007 1048576 ssh gpu-node-1 sglang serve\n";
+    let (apps, reason) = detect_mac_external_gpu_apps(
+        treeless,
+        &[],
+        &hints,
+        None,
+        Some(0.0),
+        Some(10.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+    let (apps, reason) =
+        detect("9100 1 9100 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && vllm serve m\n");
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9100]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9100, 1.1 GB)")
+    );
+}
+
+/// Zero false negatives: the engine's own row and any launcher currently running it stay
+/// external, next to remote commands or not.
+#[test]
+fn mac_external_detection_still_flags_local_gpu_work() {
+    let hints: Vec<String> = ["vllm", "ollama", "mlx_lm", "llama-server"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let ps = "\
+9100 1 9100 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && vllm serve m\n\
+9101 9100 9101 2097152 vllm serve m\n\
+9102 1 9102 1048576 sh -c cd /opt && ollama serve\n\
+9103 9102 9103 1048576 ollama serve\n\
+9104 1 9104 4194304 python3 -m mlx_lm.server --model m\n\
+9105 1 9105 4194304 /usr/local/bin/llama-server --model m\n\
+9106 1 9106 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && ollama serve\n";
+    let (apps, reason) = detect(ps);
+    assert_eq!(apps.len(), 7, "every local GPU row is listed: {apps:?}");
+    assert!(apps
+        .iter()
+        .all(|a| !a.leased && a.attribution == "external/manual"));
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9100, 1.1 GB)")
+    );
+
+    // A local engine backgrounded next to a live remote client is still external.
+    let (apps, reason) = detect(
+        "9110 1 9110 1048576 zsh -c ollama serve & ssh gpu-node-1 cd /tmp/x\n\
+         9111 9110 9111 2097152 ollama serve\n\
+         9112 9110 9112 4048 ssh gpu-node-1 cd /tmp/x\n",
+    );
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9110, 9111]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9110, 1.1 GB)")
+    );
+
+    // A launcher running a local Keel job is not "remote" either: its own local hint text counts.
+    let (apps, reason) = detect(
+        "9120 1 9120 1048576 zsh -c cd /opt/vllm && keel run --node mac-local --gpu none -- ./train\n\
+         9121 9120 9121 9120 keel run --node mac-local --gpu none -- ./train\n\
+         9122 9121 9122 1048576 ./train\n",
+    );
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9120]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9120, 1.1 GB)")
+    );
+
+    // `--` only opens a command for launchers: an engine's own arguments never hide a hint.
+    let (apps, reason) = detect("9130 1 9130 1048576 ./engine -- ssh gpu-node-1 ollama serve\n");
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9130]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process engine (pid 9130, 1.1 GB)")
+    );
+}
+
+/// An agent CLI never runs GPU work itself, so a hint in its own arguments (a prompt or model
+/// name naming an engine) is not a workload, with or without benign children; the engine it
+/// starts is caught on its own row.
+#[test]
+fn mac_external_detection_ignores_agent_cli_rows_but_not_their_gpu_children() {
+    let hints: Vec<String> = ["vllm", "mlx_lm"].iter().map(|s| s.to_string()).collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let omp = "9200 1 9200 1048576 /usr/local/bin/omp acp --model vllm/m\n";
+
+    let (apps, reason) = detect(omp);
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+    let (apps, reason) = detect(&format!("{omp}9201 9200 9201 1024 tee /tmp/tool.log\n"));
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+
+    let (apps, reason) = detect(&format!(
+        "{omp}9202 9200 9202 4194304 python3 -m mlx_lm.server --model m\n"
+    ));
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9202]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process python3 (pid 9202, 4.3 GB)")
+    );
+}
+
+/// A local Keel job keeps its lease attribution; without a lease on record only its child is the
+/// external workload, never the Keel supervisor or the shell that started it.
+#[test]
+fn mac_external_detection_keeps_local_keel_lease_attribution() {
+    let hints: Vec<String> = ["--gpu", "mlx_lm"].iter().map(|s| s.to_string()).collect();
+    let ps = "\
+4000 1 4000 3264 zsh -c KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node mac-local --gpu exclusive -- python -m mlx_lm.server\n\
+5000 4000 5000 10240 /usr/local/bin/keel run --node mac-local --gpu exclusive -- python -m mlx_lm.server\n\
+5050 5000 5050 2097152 python -m mlx_lm.server --model m\n";
+    let lease = ActiveLeaseSummary {
+        target: "mac-local".into(),
+        owner: "worker-a".into(),
+        source: "flock".into(),
+        gpu_mode: GpuMode::Exclusive,
+        ram_gb: 16.0,
+        pid: Some(5000),
+        child_pid: Some(5050),
+        active_pids: vec![5000, 5050],
+        lease_id: Some("keel-0123456789abcdef".into()),
+        cmd_hint: None,
+        waiting_tickets: 0,
+    };
+    let detect = |lease: Option<&ActiveLeaseSummary>| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            lease,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let (apps, reason) = detect(Some(&lease));
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [5000, 5050]);
+    assert!(apps.iter().all(|a| a.leased && a.attribution == "worker-a"));
+    assert!(reason.is_none(), "{reason:?}");
+
+    let (apps, reason) = detect(None);
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [5050]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process python (pid 5050, 2.1 GB)")
+    );
 }
 
 #[test]
@@ -779,6 +1217,7 @@ fn pause_window_closing_race_and_early_close_mid_run() {
             gpu_vram_total_gb: None,
             gpu_index: None,
             host_group: None,
+            cpu: None,
             metal_alloc_gb: Some(10.0),
             compute_apps: vec![],
             external_manual_busy: false,
@@ -797,18 +1236,9 @@ fn pause_window_closing_race_and_early_close_mid_run() {
     )
     .unwrap();
 
-    let cfg_c = cfg.clone();
-    let job = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["mac-local".into()],
-            "pause-job",
-            vec!["/bin/sleep".into(), "20".into()],
-        );
-        o.no_preflight = false;
-        run_lease(&cfg_c, &o).unwrap()
-    });
-
-    std::thread::sleep(Duration::from_millis(350));
+    let mut opts = base_run_opts(vec!["mac-local".into()], "pause-job", vec![]);
+    opts.no_preflight = false;
+    let (job, _) = held_job(&cfg, opts);
     let t0 = Instant::now();
     fs::write(
         &win_file,
@@ -964,14 +1394,43 @@ fn security_remote_host_unit_validation_and_fail_closed() {
     assert!(is_valid_remote_unit("keel-keel-0123456789abcdef.scope"));
     assert!(is_valid_remote_unit("fleet-flt-0123456789abcdef.scope"));
 
-    let mut cfg_bad = cfg.clone();
-    cfg_bad.nodes[1].ssh_host = Some("nonexistent.invalid".into());
+    // Reject before starting SSH. Transport failure is exercised with
+    // captured exit status and output in queue's unit tests.
     assert!(stop_and_verify_remote_scope(
-        &cfg_bad,
+        &cfg,
         "nonexistent.invalid",
         "keel-keel-0123456789abcdef.scope"
     )
-    .is_err());
+    .unwrap_err()
+    .contains("allowlist"));
+}
+
+// Wait for a real start, then hold until released or stopped by Keel.
+// Scheduler latency is not proof of overlap or of mid-run cancellation.
+fn held_job(cfg: &KeelConfig, mut opts: RunOptions) -> (std::thread::JoinHandle<i32>, String) {
+    let dir = cfg.effective_lock_dir();
+    let started = dir.join("started");
+    let release = dir.join("release").display().to_string();
+    opts.cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.05; done".into(),
+        "sh".into(),
+        started.display().to_string(),
+        release.clone(),
+    ];
+    opts.max_secs = 10;
+    let cfg = cfg.clone();
+    let job = std::thread::spawn(move || run_lease(&cfg, &opts).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(
+            !job.is_finished() && Instant::now() < deadline,
+            "holder failed to start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (job, release)
 }
 
 #[test]
@@ -1026,32 +1485,17 @@ fn atomic_ram_reservation_and_gpu_none_isolation() {
     }
     publish_memory(&cfg, 0);
 
-    let cfg_cpu = cfg.clone();
-    let t_cpu = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["mac-local".into()],
-            "cpu-job",
-            vec!["/bin/sleep".into(), "0.4".into()],
-        );
-        o.gpu_mode = GpuMode::None;
-        o.ram_gb = 10.0;
-        run_lease(&cfg_cpu, &o).unwrap()
-    });
-    std::thread::sleep(Duration::from_millis(80));
-    let t0 = Instant::now();
-    assert_eq!(
-        run_lease(
-            &cfg,
-            &base_run_opts(
-                vec!["mac-local".into()],
-                "gpu-job",
-                vec!["/usr/bin/true".into()]
-            )
-        )
-        .unwrap(),
-        0
+    let mut cpu = base_run_opts(vec!["mac-local".into()], "cpu-job", vec![]);
+    cpu.gpu_mode = GpuMode::None;
+    cpu.ram_gb = 10.0;
+    let (t_cpu, release) = held_job(&cfg, cpu);
+    let mut gpu = base_run_opts(
+        vec!["mac-local".into()],
+        "gpu-job",
+        vec!["/usr/bin/touch".into(), release],
     );
-    assert!(t0.elapsed() < Duration::from_millis(300));
+    gpu.timeout_secs = 3;
+    assert_eq!(run_lease(&cfg, &gpu).unwrap(), 0);
     assert_eq!(t_cpu.join().unwrap(), 0);
 }
 
@@ -1134,6 +1578,7 @@ fn telemetry_counter_reset_and_outage_adversary() {
             gpu_vram_total_gb: None,
             gpu_index: None,
             host_group: None,
+            cpu: None,
             metal_alloc_gb: None,
             compute_apps: vec![],
             external_manual_busy: false,
@@ -1252,6 +1697,7 @@ fn all_src_files_are_100_percent_model_engine_and_device_agnostic() {
     for file in [
         "src/config.rs",
         "src/console.rs",
+        "src/cpu.rs",
         "src/gateway.rs",
         "src/jobs.rs",
         "src/job_key.rs",
@@ -1294,14 +1740,35 @@ fn all_src_files_are_100_percent_model_engine_and_device_agnostic() {
     }
 }
 
+/// Counters from a 256 GiB Mac whose build jobs had filled 83 GB of file cache. The categories add
+/// up to 15 GB more than the machine has, so `total - used` reported 75.5 GB available.
+#[test]
+fn mac_available_ram_counts_file_cache_and_survives_overlapping_counters() {
+    const TOTAL: u64 = 274_877_906_944;
+    let vm_stat = |free: u64, file: u64| {
+        format!(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+             Pages free: {free}.\nPages active: 6549261.\nPages inactive: 7485895.\n\
+             Pages speculative: 29514.\nPages wired down: 685308.\nPages purgeable: 30052.\n\
+             File-backed pages: {file}.\nAnonymous pages: 8997453.\n\
+             Pages occupied by compressor: 2518775.\n"
+        )
+    };
+    let (used, avail) = parse_mac_vm_stat(&vm_stat(421_797, 5_067_217), TOTAL).unwrap();
+    assert!((avail - 90.4).abs() < 0.1, "{avail}");
+    assert!((used + avail - 274.9).abs() < 0.1);
+    // Reading files moves pages from free to cache; both can be handed out.
+    let (_, cached) = parse_mac_vm_stat(&vm_stat(21_797, 5_467_217), TOTAL).unwrap();
+    assert!((cached - avail).abs() < 1e-9);
+    // Never more than the machine has, and no guess when a counter is missing.
+    let (used, avail) = parse_mac_vm_stat(&vm_stat(u64::MAX, 1), TOTAL).unwrap();
+    assert!(used == 0.0 && (avail - 274.9).abs() < 0.1);
+    let partial = vm_stat(1, 1).replace("File-backed pages", "Other pages");
+    assert_eq!(parse_mac_vm_stat(&partial, TOTAL), None);
+}
+
 #[test]
 fn parsers_and_keel_run_sigterm_cleanup() {
-    let (used, avail) = parse_mac_vm_stat(
-        "page size of 16384 bytes\nPages wired down: 460000.\nAnonymous pages: 4900000.\nPages purgeable: 100000.\nPages occupied by compressor: 30000.\n",
-        274_877_906_944,
-    )
-    .unwrap();
-    assert!((used - 86.67).abs() < 1.0 && (avail - 188.2).abs() < 1.0);
     assert_eq!(
         parse_mac_ioreg_metal(
             "\"PerformanceStatistics\" = {\"Alloc system memory\"=55353802752,\"Device Utilization %\"=14}"
@@ -1381,6 +1848,7 @@ fn create_ticket_and_legacy_interop_ordering() {
             owner: "batch-job",
             priority: Priority::P2,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             interruptible: false,
             lease_id: "keel-00000000000000aa",
@@ -1396,6 +1864,7 @@ fn create_ticket_and_legacy_interop_ordering() {
             owner: "interactive-job",
             priority: Priority::P0,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             interruptible: false,
             lease_id: "keel-00000000000000bb",
@@ -1416,52 +1885,21 @@ fn remote_shared_leases_coexist_and_show_active_in_queue() {
     let (_tmp, cfg) = temp_config();
     ensure_target_layout(cfg.effective_lock_dir(), None, "gpu-1").unwrap();
 
-    let cfg_1 = cfg.clone();
-    let t1 = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["gpu-1".into()],
-            "remote-shared-1",
-            vec!["/bin/sleep".into(), "0.9".into()],
-        );
-        o.gpu_mode = GpuMode::Shared;
-        o.no_preflight = true;
-        run_lease(&cfg_1, &o).unwrap()
-    });
-
-    // Wait for job 1 to acquire and appear active in the unified queue.
-    let mut saw_active = false;
-    for _ in 0..40 {
-        if list_queue(&cfg)
-            .unwrap()
-            .iter()
-            .any(|e| e.owner == "remote-shared-1" && e.state == LeaseState::Active)
-        {
-            saw_active = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_active,
-        "running remote shared lease must show as Active in queue"
-    );
-
-    // Second --gpu shared job on the same remote node must start immediately and exit 0.
-    let t0 = Instant::now();
-    let mut o2 = base_run_opts(
+    let mut first = base_run_opts(vec!["gpu-1".into()], "remote-shared-1", vec![]);
+    first.gpu_mode = GpuMode::Shared;
+    let (t1, release) = held_job(&cfg, first);
+    assert!(list_queue(&cfg)
+        .unwrap()
+        .iter()
+        .any(|e| e.owner == "remote-shared-1" && e.state == LeaseState::Active));
+    let mut second = base_run_opts(
         vec!["gpu-1".into()],
         "remote-shared-2",
-        vec!["/usr/bin/true".into()],
+        vec!["/usr/bin/touch".into(), release],
     );
-    o2.gpu_mode = GpuMode::Shared;
-    o2.no_preflight = true;
-    o2.timeout_secs = 2;
-    assert_eq!(run_lease(&cfg, &o2).unwrap(), 0);
-    assert!(
-        t0.elapsed() < Duration::from_millis(500),
-        "second remote shared lease waited instead of running concurrently ({:?})",
-        t0.elapsed()
-    );
+    second.gpu_mode = GpuMode::Shared;
+    second.timeout_secs = 2;
+    assert_eq!(run_lease(&cfg, &second).unwrap(), 0);
     assert_eq!(t1.join().unwrap(), 0);
 }
 
@@ -1524,6 +1962,17 @@ fn forged_remote_scope_id_cannot_traverse_paths_or_bypass_fencing() {
 fn failed_ram_probe_fails_closed_even_when_ram_total_gb_configured() {
     assert_eq!(apply_ram_total_override(None, Some(128.0)), None);
     assert_eq!(apply_ram_total_override(None, None), None);
+    assert_eq!(
+        apply_ram_total_override(Some((32.0, 20.0)), Some(128.0)),
+        Some((32.0, 20.0))
+    );
+    assert_eq!(
+        parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 0 kB\nMemFree: 30 kB")
+            .unwrap()
+            .2,
+        0.0
+    );
+    assert!(parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 101 kB").is_none());
     assert_eq!(
         apply_ram_total_override(Some((256.0, 40.0)), Some(128.0)),
         Some((128.0, 40.0))
@@ -1692,6 +2141,7 @@ fn local_linux_cuda_job_attributed_via_child_pid_and_tree() {
         targets: vec!["rtx-local".into()],
         gpu_mode: GpuMode::Shared,
         ram_gb: 32.0,
+        cpu: Default::default(),
         owner: "local-trainer".into(),
         source: "flock".into(),
         queued_at: None,

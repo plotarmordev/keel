@@ -81,6 +81,7 @@ impl Waiter {
                 targets: vec![target.into()],
                 auto_place: false,
                 ram_gb: job.ram_gb.into(),
+                cpu: Default::default(),
                 gpu_mode: if job.kind == Kind::Gpu {
                     GpuMode::Exclusive
                 } else {

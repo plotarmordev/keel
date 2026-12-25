@@ -56,6 +56,7 @@ fn node(name: &str, short: &str, temp_c: Option<f64>, reachable: bool) -> NodeSn
         gpu_vram_total_gb: None,
         gpu_index: None,
         host_group: None,
+        cpu: None,
         metal_alloc_gb: None,
         compute_apps: vec![],
         external_manual_busy: false,

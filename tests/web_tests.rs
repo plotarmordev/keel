@@ -70,6 +70,7 @@ fn make_test_state(now: i64, caller_label: &str) -> KeelState {
                 gpu_vram_total_gb: None,
                 gpu_index: None,
                 host_group: None,
+                cpu: None,
                 metal_alloc_gb: None,
                 compute_apps: vec![ComputeApp {
                     pid: 1234,
@@ -111,6 +112,7 @@ fn make_test_state(now: i64, caller_label: &str) -> KeelState {
                 gpu_vram_total_gb: None,
                 gpu_index: None,
                 host_group: None,
+                cpu: None,
                 metal_alloc_gb: None,
                 compute_apps: vec![],
                 external_manual_busy: false,
@@ -632,6 +634,7 @@ async fn web_console_is_rendered_server_side_from_state_queue_and_history() {
             notify_target: None,
             gpu_mode: GpuMode::Exclusive,
             ram_gb: 0.5,
+            cpu: Default::default(),
             priority: Priority::P2,
             max_secs: 60,
             timeout_secs: 0,

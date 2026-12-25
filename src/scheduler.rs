@@ -96,7 +96,6 @@ impl PauseWindowState {
         match state.trim().to_ascii_lowercase().as_str() {
             "open" => PauseWindowState::Open { until_epoch: until },
             "closed" => PauseWindowState::Closed,
-            "none" => PauseWindowState::NoneConfigured,
             _ => PauseWindowState::Unknown,
         }
     }
@@ -242,7 +241,7 @@ impl NodeState {
             reachable: true,
             ram_total_gb: Some(total_gb),
             ram_available_gb: Some(avail_gb),
-            ram_safety_margin_gb: 16.0,
+            ram_safety_margin_gb: crate::config::NodeConfig::default().memory_floor(total_gb),
             resident_baseline_gb: 0.0,
             gpu_wired_limit_gb: None,
             external_manual_busy: false,
@@ -764,9 +763,6 @@ fn evaluate_queued_request(
     if req.ram_gb > 0.0 {
         for t in &req.targets {
             let node = nodes[t.as_str()];
-            if node.is_remote {
-                continue;
-            }
             if let Some(total) = node.ram_total_gb.filter(|v| v.is_finite() && *v > 0.0) {
                 let statically_impossible =
                     req.ram_gb + node.resident_baseline_gb + node.ram_safety_margin_gb > total
@@ -853,7 +849,7 @@ fn evaluate_queued_request(
             })
         });
         if let Some(busy_t) = gpu_busy {
-            if matches!(eff_prio, Priority::P0 | Priority::P1) {
+            if !global_legacy && matches!(eff_prio, Priority::P0 | Priority::P1) {
                 for active in snapshot.active_leases.iter().filter(|a| {
                     a.owner_alive
                         && a.priority == Priority::P2
@@ -943,9 +939,6 @@ fn evaluate_queued_request(
     if req.ram_gb > 0.0 {
         for t in &targets {
             let node = nodes[t.as_str()];
-            if node.is_remote {
-                continue;
-            }
             let (Some(tot), Some(avail)) = (node.ram_total_gb, node.ram_available_gb) else {
                 return defer(
                     acct,
@@ -1176,6 +1169,29 @@ mod tests {
     }
 
     #[test]
+    fn remote_impossible_jobs_leave_the_queue_and_shared_jobs_respect_capacity() {
+        let mut node = NodeState::healthy_local("gpu", 32.0, 30.0);
+        node.is_remote = true;
+        node.ram_safety_margin_gb = 8.0;
+        let mut snap = ClusterSnapshot {
+            nodes: vec![node],
+            ..Default::default()
+        };
+        for (i, ram) in [25.0, 16.0, 10.0].into_iter().enumerate() {
+            let mut job = req(&i.to_string(), &["gpu"], Some(Priority::P1), i as u64);
+            job.ram_gb = ram;
+            job.gpu_mode = GpuMode::Shared;
+            snap.queued.push(job);
+        }
+        let actions = decide(&snap, 1000);
+        assert!(matches!(&actions[0], Action::RejectFatal { lease_id, .. } if lease_id == "0"));
+        assert!(matches!(&actions[1], Action::Grant { lease_id, .. } if lease_id == "1"));
+        assert!(
+            matches!(&actions[2], Action::Defer { lease_id, reason: DeferReason::RamBudgetExceeded { .. }, .. } if lease_id == "2")
+        );
+    }
+
+    #[test]
     fn legacy_fifo_mode_prevents_gang_divergence_and_fences_fail_closed() {
         let snap = ClusterSnapshot {
             nodes: vec![
@@ -1239,5 +1255,12 @@ mod tests {
         assert_eq!(run1, decide(&snap, 500));
         assert!(run1.iter().any(|a| matches!(a, Action::YieldP2 { holder_lease_id, requested_by, .. } if holder_lease_id == "batch-1" && requested_by == "p0-work")));
         assert!(run1.iter().any(|a| matches!(a, Action::RejectFatal { lease_id, reason: FatalReason::UnknownTarget { .. } } if lease_id == "bad-target")));
+        let legacy = ClusterSnapshot {
+            legacy_fifo_mode: true,
+            ..snap
+        };
+        assert!(!decide(&legacy, 500)
+            .iter()
+            .any(|a| matches!(a, Action::YieldP2 { .. })));
     }
 }

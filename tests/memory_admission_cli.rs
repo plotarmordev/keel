@@ -99,6 +99,102 @@ fn exists(dir: &Path, file: &str) -> bool {
 }
 
 #[test]
+fn cancellation_fences_and_pressure_during_admission_prevent_spawn() {
+    use std::os::unix::io::AsRawFd;
+    for cause in ["cancel", "fence", "pressure", "deadline"] {
+        let rig = Rig::new();
+        rig.write_sample(0);
+        let cfg = keel::config::KeelConfig::load_or_default(Some(&rig.cfg)).unwrap();
+        let layout = keel::queue::ensure_target_layout(&cfg.lock_dir, None, "node-a").unwrap();
+        let register = fs::File::open(&layout.register_lock).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(register.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        // CPU admission takes host-memory.lock then register.lock. Holding
+        // the latter puts the waiter past the snapshot but before commit.
+        let mut run = rig
+            .keel(&[
+                "run",
+                "--node",
+                "node-a",
+                "--gpu",
+                "none",
+                "--ram",
+                "1",
+                "--no-preflight",
+                "--timeout",
+                "1s",
+                "--",
+                "/usr/bin/touch",
+                "started",
+            ])
+            .spawn()
+            .unwrap();
+        wait_for(|| {
+            keel::telemetry::probe_file_flocked(&layout.state_dir.join("host-memory.lock"))
+                == Some(true)
+        });
+        match cause {
+            "cancel" => {
+                assert_eq!(unsafe { libc::kill(run.id() as i32, libc::SIGTERM) }, 0);
+            }
+            "fence" => {
+                fs::create_dir_all(cfg.lock_dir.join("remote-scopes")).unwrap();
+                fs::write(cfg.lock_dir.join("remote-scopes/bad.json"), "{}").unwrap();
+            }
+            "deadline" => std::thread::sleep(Duration::from_millis(1100)),
+            _ => fs::write(
+                layout.state_dir.join("memory-hold.json"),
+                r#"{"at_ms":1,"hold":"pressure"}"#,
+            )
+            .unwrap(),
+        }
+        drop(register);
+        assert_eq!(
+            run.wait().unwrap().code(),
+            Some(if cause == "cancel" { 130 } else { 124 })
+        );
+        assert!(!exists(rig.temp.path(), "started"));
+        assert!(keel::queue::list_queue(&cfg).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn duplicate_explicit_lease_id_cannot_cross_gpu_targets() {
+    let rig = Rig::new();
+    rig.write_sample(0);
+    let mut first = rig.hold("node-a", "one", "64", None);
+    wait_for(|| rig.started("one"));
+    let rows: serde_json::Value =
+        serde_json::from_slice(&rig.keel(&["queue", "--json"]).output().unwrap().stdout).unwrap();
+    let id = rows[0]["id"].as_str().unwrap();
+    let duplicate = rig
+        .keel(&[
+            "run",
+            "--node",
+            "node-b",
+            "--gpu",
+            "none",
+            "--no-preflight",
+            "--lease-id",
+            id,
+            "--ram",
+            "64",
+            "--",
+            "/usr/bin/touch",
+            "duplicate",
+        ])
+        .output()
+        .unwrap();
+    rig.allow_exit("one");
+    assert!(first.wait().unwrap().success());
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already has a waiter"));
+    assert!(!exists(rig.temp.path(), "duplicate"));
+}
+
+#[test]
 fn two_64_gb_runs_share_host_and_third_waits_for_a_release() {
     let rig = Rig::new();
     rig.write_sample(60);

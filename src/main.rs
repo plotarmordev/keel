@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use keel::config::{KeelConfig, ListenerConfig, Priority};
+use keel::cpu::CpuRequest;
 use keel::gateway;
 use keel::queue::{self, EnqueueOptions, GpuMode, RunOptions};
 use keel::status;
@@ -95,6 +96,15 @@ enum Commands {
         gang: Option<String>,
         #[arg(long, default_value_t = 0.0)]
         ram: f64,
+        /// Cores to reserve per machine: a number, `auto` (a quarter of what leases may hold) or
+        /// `all`. Exports KEEL_ALLOCATED_CPUS. For CPU-only work add `--gpu none`
+        #[arg(
+            long,
+            value_name = "N|auto|all",
+            default_value_t,
+            allow_negative_numbers = true
+        )]
+        cpu: CpuRequest,
         #[arg(long, default_value = "exclusive")]
         gpu: String,
         #[arg(long, default_value = "p1")]
@@ -138,6 +148,15 @@ enum Commands {
         gang: Option<String>,
         #[arg(long, default_value_t = 0.0)]
         ram: f64,
+        /// Cores to reserve per machine: a number, `auto` (a quarter of what leases may hold) or
+        /// `all`. Exports KEEL_ALLOCATED_CPUS. For CPU-only work add `--gpu none`
+        #[arg(
+            long,
+            value_name = "N|auto|all",
+            default_value_t,
+            allow_negative_numbers = true
+        )]
+        cpu: CpuRequest,
         #[arg(long, default_value = "exclusive")]
         gpu: String,
         #[arg(long, default_value = "p2")]
@@ -319,6 +338,7 @@ async fn run_command(
             auto_place,
             gang,
             ram,
+            cpu,
             gpu,
             prio,
             max,
@@ -346,6 +366,7 @@ async fn run_command(
                     targets,
                     auto_place,
                     ram_gb: ram,
+                    cpu,
                     gpu_mode: GpuMode::from_str(&gpu)?,
                     priority: Priority::from_str(&prio)?,
                     max_secs: queue::parse_duration_secs(&max)?,
@@ -369,6 +390,7 @@ async fn run_command(
             kind,
             gang,
             ram,
+            cpu,
             gpu,
             prio,
             max,
@@ -394,6 +416,7 @@ async fn run_command(
                     targets,
                     auto_place,
                     ram_gb: ram,
+                    cpu,
                     gpu_mode: GpuMode::from_str(&gpu)?,
                     priority: Priority::from_str(&prio)?,
                     max_secs: queue::parse_duration_secs(&max)?,

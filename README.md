@@ -13,7 +13,7 @@ With 44 GB free, the job would leave just 20 GB. With 64 GB free, it leaves
 40 GB. Only the second host clears the 28 GB floor in this example.
 
 [Quickstart](#quickstart) · [Jobs](#run-or-queue-a-job) ·
-[Memory](#memory-guard) · [Resident models](#resident-models) ·
+[Memory](#memory-guard) · [CPU](#cpu-budget) · [Resident models](#resident-models) ·
 [Gateway](#inference-gateway) · [Guests](#guest-jobs)
 
 ## Quickstart
@@ -35,7 +35,7 @@ use `cargo build --release --locked` and run `./target/release/keel status`.
 
 | To see | Run |
 | :--- | :--- |
-| Free RAM, GPU use, owners and the queue | `keel status` |
+| Free RAM and cores, GPU use, owners and the queue | `keel status` |
 | A fresh probe instead of cached data | `keel status --live` |
 | A desktop table or JSON for scripts | `keel status --wide` or `--json` |
 | A static HTML snapshot | `keel dashboard --out keel.html` |
@@ -79,6 +79,8 @@ keel queue --history
 
 - `--gpu exclusive` is the default. Use `shared` for compatible GPU jobs or
   `none` for CPU work. `--timeout` limits the wait; `--max` limits the run.
+- `--cpu` reserves cores for builds and test suites. See
+  [CPU budget](#cpu-budget).
 - `--job-key` blocks duplicate queued or running work for the same account
   and lock directory. Use `keel release "$id"` to cancel a queued job.
 - Run `keel daemon` as the submitting user to restart lost waiters, clean up
@@ -151,6 +153,56 @@ Set `min_free_ram_pct`, `min_free_ram_gb` (takes precedence) or
 `memory_cooldown_secs` per node. GPUs on one host share the RAM budget.
 The optional `[thermal]` rules in the example hold new GPU jobs on hot nodes.
 Neither guard guarantees protection from an instantaneous allocation spike.
+
+## CPU budget
+
+Ten parallel builds that each start a worker per core make the whole machine
+crawl. With `--cpu`, they queue for cores instead:
+
+```sh
+keel run --node local --gpu none \
+  --cpu 8 -- cargo build
+```
+
+| `--cpu` | Cores reserved on each machine |
+| :--- | :--- |
+| `0` (default) | None. Nothing changes for the job |
+| `8` | Eight |
+| `auto` | A quarter of what leases may hold, so four such jobs fit |
+| `all` | Everything leases may hold |
+
+Keel detects the core count and keeps 10% of it free for your desktop, but at
+least two cores: 2 of 8 or 20 cores, 4 of 36. Set `min_free_cpu_pct`,
+`min_free_cpu_cores` (takes precedence) or `cpu_cores`, an upper limit, per
+node.
+
+- **Order is strict.** A small job never passes a larger one that is waiting
+  for cores. A job held back by a GPU or RAM doesn't block the line. RAM itself
+  has no queue, so a job that needs a lot of both can still wait for RAM.
+- **Work started outside Keel counts too.** A job waits until the cores it wants
+  are idle. If the machine stays busy, Keel still starts one job at a time
+  after a minute. `--no-preflight` skips this check, never the budget.
+- **`--node auto`** tries machines with enough free cores first.
+
+`--cpu` is a reservation, **not a hard limit**. The job gets
+`KEEL_ALLOCATED_CPUS`, plus `LEAN_NUM_THREADS`, `RAYON_NUM_THREADS` and
+`CARGO_BUILD_JOBS`. A smaller value you set yourself is kept. `lake build` can
+still use more, because every `lean` process has its own thread pool. Give
+other tools their worker count yourself. A browser worker keeps about two cores
+busy, so for Playwright I use half:
+
+```sh
+keel run --node local --gpu none --cpu 8 \
+  -- npx playwright test --workers=4
+```
+
+Jobs with `--gpu none` also run at nice 10, unless they are `--prio p0`. That is
+best effort. On macOS, for example, it doesn't reach WebKit's page processes.
+
+Don't use `--cpu` again inside a job that already holds cores; Keel refuses it,
+because the inner job would wait for the outer one. After upgrading, restart
+`keel collect` and `keel daemon`: an older collector doesn't report remote
+cores, and an older daemon drops `--cpu` when it restarts a waiter.
 
 ## Resident models
 
@@ -231,8 +283,10 @@ output stay on the Linux host, off the controller's SSH connection.
 
 **Emergency memory guard:** unlike normal RAM admission, the guest watchdog
 checks once a second and attempts to remove the worker if `MemAvailable` falls
-below `floor_kb` or can't be read. Test isolation, cleanup and watchdog timing
-on your hardware before granting access to the guest socket.
+below 28% of `MemTotal` or the readings are invalid. Set `floor_kb` in the
+guest policy for an absolute floor instead. A brief recovery doesn't cancel
+a pending stop. Test isolation, cleanup and watchdog timing on your hardware
+before granting access to the guest socket.
 
 ## Security and development
 

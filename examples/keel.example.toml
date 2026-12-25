@@ -76,6 +76,10 @@ role = "Apple Silicon Workstation"
 # min_free_ram_gb = 50.0  # takes precedence over percentage
 # memory_cooldown_secs = 60
 # memory_log_dir = "/var/log/keel"
+# Cores are detected; 10%, at least two, stay free of `--cpu` leases. Optional overrides:
+# min_free_cpu_pct = 10.0
+# min_free_cpu_cores = 6  # takes precedence over percentage
+# cpu_cores = 24          # count at most this many
 gpu_wired_limit_gb = 140.0
 resident_baseline_gb = 24.0
 

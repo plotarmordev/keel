@@ -9,16 +9,29 @@ fn display_label(n: &NodeSnapshot) -> &str {
         .unwrap_or(&n.name)
 }
 
+/// Reachable nodes, counting a shared multi-GPU host only once.
+fn hosts(nodes: &[NodeSnapshot]) -> impl Iterator<Item = &NodeSnapshot> {
+    let mut seen_groups: HashSet<&str> = HashSet::new();
+    nodes.iter().filter(move |n| {
+        n.reachable
+            && n.host_group
+                .as_deref()
+                .is_none_or(|group| seen_groups.insert(group))
+    })
+}
+
+/// Free and total cores across hosts that report them.
+fn sum_host_cores(nodes: &[NodeSnapshot]) -> Option<(u32, u32)> {
+    hosts(nodes)
+        .filter_map(|n| n.cpu.as_ref())
+        .map(|c| (c.free, c.cores))
+        .reduce(|a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)))
+}
+
 /// Sum host RAM across reachable nodes, counting shared multi-GPU hosts only once.
 fn sum_host_ram(nodes: &[NodeSnapshot]) -> (f64, f64) {
-    let mut seen_groups: HashSet<&str> = HashSet::new();
     let (mut free_sum, mut total_sum) = (0.0, 0.0);
-    for n in nodes.iter().filter(|n| n.reachable) {
-        if let Some(group) = n.host_group.as_deref() {
-            if !seen_groups.insert(group) {
-                continue;
-            }
-        }
+    for n in hosts(nodes) {
         if let Some(a) = n.ram_available_gb {
             free_sum += a;
         }
@@ -93,8 +106,11 @@ pub fn format_status_compact(state: &KeelState) -> String {
     } else {
         format!(" | Window: {}", state.primary_pause_window())
     };
+    let cores_part = sum_host_cores(&state.nodes)
+        .map(|(free, total)| format!(" | CPU: {free}/{total} cores free"))
+        .unwrap_or_default();
     let mut out = format!(
-        "Keel: {free_sum:.1}/{total_sum:.1} GB free | Queue: {}{window_part}\n",
+        "Keel: {free_sum:.1}/{total_sum:.1} GB free{cores_part} | Queue: {}{window_part}\n",
         state.queue_total
     );
     if state.nodes.iter().any(|n| n.external_manual_busy) {
@@ -128,12 +144,14 @@ pub fn format_status_compact(state: &KeelState) -> String {
             gpu_base
         };
         let gpu_width = if any_vram { 30 } else { 16 };
+        let cores = n.cpu.as_ref().map(|c| format!(" · {}", c.label()));
         out.push_str(&format!(
-            "  {:<12} {:<22} {:<width$} {}\n",
+            "  {:<12} {:<22} {:<width$} {}{}\n",
             display_label(n),
             ram,
             gpu,
             node_owner_label(n),
+            cores.unwrap_or_default(),
             width = gpu_width,
         ));
     }
@@ -201,8 +219,11 @@ pub fn format_status_wide(state: &KeelState) -> String {
     } else {
         format!("  |  Pause window: {}", state.primary_pause_window())
     };
+    let cores_part = sum_host_cores(&state.nodes)
+        .map(|(free, total)| format!("  |  Free CPU: {free} / {total} cores"))
+        .unwrap_or_default();
     let mut out = format!(
-        "Keel Status ({})  |  Free RAM: {free_sum:.1} / {total_sum:.1} GB  |  Queue: {}{window_part}\n\n",
+        "Keel Status ({})  |  Free RAM: {free_sum:.1} / {total_sum:.1} GB{cores_part}  |  Queue: {}{window_part}\n\n",
         state.timestamp_utc, state.queue_total
     );
     let thermal = thermal_lines(state);
@@ -255,8 +276,9 @@ pub fn format_status_wide(state: &KeelState) -> String {
         } else if let Some(r) = &n.external_manual_reason {
             r.clone()
         } else {
+            let cores = n.cpu.as_ref().map(|c| format!(", {}", c.label()));
             n.ram_available_gb
-                .map(|a| format!("{a:.1} GB free"))
+                .map(|a| format!("{a:.1} GB free{}", cores.unwrap_or_default()))
                 .unwrap_or_else(|| "unknown".into())
         };
         if show_vram {

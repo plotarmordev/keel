@@ -1,5 +1,6 @@
 pub mod config;
 pub mod console;
+pub mod cpu;
 pub mod gateway;
 mod job_key;
 pub mod jobs;

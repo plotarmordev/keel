@@ -238,16 +238,29 @@ pub(super) async fn reconcile(
     Ok(())
 }
 
-fn available(mem: &str) -> Option<u64> {
+fn memory_kb(mem: &str, field: &str) -> Option<u64> {
     let mut fields = mem
         .lines()
-        .find_map(|s| s.strip_prefix("MemAvailable:"))?
+        .find_map(|s| s.strip_prefix(field))?
         .split_whitespace();
     let value = fields.next()?.parse().ok()?;
     (fields.next() == Some("kB") && fields.next().is_none()).then_some(value)
 }
-fn above_floor(mem: &str, floor: u64) -> bool {
-    available(mem).is_some_and(|kb| kb >= floor)
+fn above_floor(mem: &str, floor: Option<u64>) -> bool {
+    let (Some(total), Some(available)) =
+        (memory_kb(mem, "MemTotal:"), memory_kb(mem, "MemAvailable:"))
+    else {
+        return false;
+    };
+    total > 0
+        && available <= total
+        && match floor {
+            Some(kb) => available >= kb,
+            None => {
+                u128::from(available) * 100
+                    >= u128::from(total) * u128::from(crate::config::DEFAULT_FREE_RAM_PCT)
+            }
+        }
 }
 fn safe_memory(policy: &Policy) -> bool {
     fs::read_to_string("/proc/meminfo").is_ok_and(|s| above_floor(&s, policy.floor_kb))
@@ -284,6 +297,18 @@ fn check(root: &Path, policy: &Policy, g: &Grant) -> io::Result<()> {
             && outcome(root, g)?.is_none(),
     )
 }
+fn stop_reason(prior: Option<End>, safe: bool, expired: bool, connected: bool) -> Option<End> {
+    // A transient recovery must not cancel a failed removal for this generation.
+    prior.or(if !safe {
+        Some(End::OomGuard)
+    } else if expired {
+        Some(End::Expired)
+    } else if !connected {
+        Some(End::LostBridge)
+    } else {
+        None
+    })
+}
 pub(super) async fn watchdog(policy: &Policy) -> io::Result<()> {
     let root = Path::new(ROOT);
     let _lock = crate::memory::locked_file(&root.join("watchdog.lock"), true, 0o600)?;
@@ -297,16 +322,12 @@ pub(super) async fn watchdog(policy: &Policy) -> io::Result<()> {
         let Some(d) = load::<Dirty>(&root.join(MARKER))? else {
             continue;
         };
-        let end = if !safe {
-            End::OomGuard
-        } else if now() >= d.grant.until {
-            End::Expired
-        } else if !fresh(root, "relay", 5) {
-            End::LostBridge
-        } else {
+        let prior = outcome(root, &d.grant)?;
+        let Some(end) = stop_reason(prior, safe, now() >= d.grant.until, fresh(root, "relay", 5))
+        else {
             continue;
         };
-        if outcome(root, &d.grant)?.is_none() {
+        if prior.is_none() {
             if end == End::OomGuard {
                 eprintln!("[keel-guest] oom_guard: host MemAvailable low or unavailable; stopping guest worker");
             }

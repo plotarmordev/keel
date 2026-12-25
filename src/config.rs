@@ -492,16 +492,39 @@ pub struct NodeConfig {
     pub min_free_ram_gb: Option<f64>,
     pub memory_cooldown_secs: Option<u64>,
     pub memory_log_dir: Option<PathBuf>,
+    /// Upper limit on the cores Keel counts on this host (default: all it detects).
+    pub cpu_cores: Option<u32>,
+    /// Cores kept free of `--cpu` leases: 10% of the host by default, at least two; a core count
+    /// takes precedence.
+    pub min_free_cpu_pct: Option<f64>,
+    pub min_free_cpu_cores: Option<u32>,
     pub gpu_wired_limit_gb: Option<f64>,
     pub resident_baseline_gb: f64,
     pub pause_window_file: Option<String>,
     pub pause_window_ssh_host: Option<String>,
 }
 
+pub(crate) const DEFAULT_FREE_RAM_PCT: u8 = 28;
+const DEFAULT_FREE_CPU_PCT: f64 = 10.0;
+/// Ten percent of a small host is less than one busy desktop app.
+const DEFAULT_FREE_CPU_CORES: u32 = 2;
+
 impl NodeConfig {
     pub(crate) fn memory_floor(&self, total_gb: f64) -> f64 {
-        self.min_free_ram_gb
-            .unwrap_or_else(|| total_gb * (self.min_free_ram_pct.unwrap_or(28.0) / 100.0))
+        self.min_free_ram_gb.unwrap_or_else(|| {
+            total_gb
+                * self
+                    .min_free_ram_pct
+                    .unwrap_or(f64::from(DEFAULT_FREE_RAM_PCT))
+                / 100.0
+        })
+    }
+
+    pub(crate) fn cpu_reserve(&self, cores: u32) -> u32 {
+        let share = |pct: f64| (f64::from(cores) * pct / 100.0).ceil() as u32;
+        self.min_free_cpu_cores
+            .or(self.min_free_cpu_pct.map(share))
+            .unwrap_or_else(|| share(DEFAULT_FREE_CPU_PCT).max(DEFAULT_FREE_CPU_CORES))
     }
 
     pub(crate) fn memory_cooldown(&self) -> u64 {
@@ -667,7 +690,6 @@ pub fn default_nodes() -> Vec<NodeConfig> {
         lock_target: "local".into(),
         kind: NodeKind::Auto,
         role: "Local Machine".into(),
-        ram_safety_margin_gb: 16.0,
         ..NodeConfig::default()
     }]
 }
@@ -761,6 +783,14 @@ impl KeelConfig {
             if n.external_gpu_mem_mb.is_none() {
                 n.external_gpu_mem_mb = self.external_gpu_mem_mb;
             }
+            if n.ram_total_gb.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || n.gpu_wired_limit_gb
+                    .is_some_and(|v| !v.is_finite() || v < 0.0)
+                || !n.resident_baseline_gb.is_finite()
+                || n.resident_baseline_gb < 0.0
+            {
+                return Err(format!("invalid RAM limits on node '{}'", n.name));
+            }
             if n.min_free_ram_pct
                 .is_some_and(|v| !(0.0..=100.0).contains(&v))
                 || n.min_free_ram_gb.is_some_and(|v| !v.is_finite() || v < 0.0)
@@ -770,6 +800,13 @@ impl KeelConfig {
                     n.name
                 ));
             }
+        }
+        if let Some(n) = self.nodes.iter().find(|n| {
+            n.cpu_cores == Some(0)
+                || n.min_free_cpu_pct
+                    .is_some_and(|v| !(0.0..=100.0).contains(&v))
+        }) {
+            return Err(format!("invalid CPU limits on node '{}'", n.name));
         }
         let node_names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         self.thermal.validate(&node_names)?;
@@ -821,11 +858,14 @@ impl KeelConfig {
     }
 
     pub fn node_by_lock_target(&self, target: &str) -> Option<&NodeConfig> {
-        self.nodes.iter().find(|n| {
-            n.lock_target == target
-                || n.name == target
-                || n.aliases.iter().any(|a| a.eq_ignore_ascii_case(target))
-        })
+        self.nodes
+            .iter()
+            .find(|n| n.lock_target == target)
+            .or_else(|| {
+                self.nodes.iter().find(|n| {
+                    n.name == target || n.aliases.iter().any(|a| a.eq_ignore_ascii_case(target))
+                })
+            })
     }
 
     pub fn known_lock_targets(&self) -> Vec<String> {
@@ -847,8 +887,9 @@ impl KeelConfig {
         any_of: bool,
     ) -> Result<(Vec<String>, bool), String> {
         // A configured node, alias, or group named `auto`/`any` keeps its explicit meaning.
-        let auto =
-            node.is_some_and(|n| is_auto_node(n) && self.resolve_targets(Some(n), None).is_err());
+        let auto = !any_of
+            && node
+                .is_some_and(|n| is_auto_node(n) && self.resolve_targets(Some(n), None).is_err());
         if !auto && !any_of {
             if kind.is_some() {
                 return Err("--kind only applies to --node auto".into());
@@ -868,6 +909,13 @@ impl KeelConfig {
         let offered = match (auto, gang) {
             (true, Some(_)) => return Err("specify either --node or --gang, not both".into()),
             (true, None) => None,
+            // A detached auto waiter replays canonical targets, not a new group or alias.
+            (false, None) if any_of => Some(
+                node.unwrap_or_default()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect(),
+            ),
             (false, _) => Some(self.resolve_targets(node, gang)?),
         };
         let mut out: Vec<String> = Vec::new();
@@ -995,6 +1043,19 @@ impl KeelConfig {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn invalid_memory_limits_cannot_disable_admission_checks() {
+        for setting in [
+            "ram_total_gb = -1.0",
+            "resident_baseline_gb = nan",
+            "gpu_wired_limit_gb = inf",
+        ] {
+            let mut cfg: KeelConfig =
+                toml::from_str(&format!("[[nodes]]\nname = 'a'\n{setting}")).unwrap();
+            assert!(cfg.normalize().is_err(), "{setting}");
+        }
+    }
 
     #[test]
     fn resolves_callers_canonical_ip_listener_default_and_blocks_loopback_p0_spoof() {

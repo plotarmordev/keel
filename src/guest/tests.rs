@@ -13,7 +13,7 @@ pub(super) fn test_policy() -> Policy {
         owner: TEST_OWNER.into(),
         socket: DEFAULT_SOCKET.into(),
         ledger: DEFAULT_LEDGER.into(),
-        floor_kb: default_floor(),
+        floor_kb: None,
     }
 }
 
@@ -82,6 +82,10 @@ fn policy_validates_target_owner_socket_ledger_and_image() {
     assert_eq!(ok.owner, DEFAULT_OWNER);
     assert_eq!(ok.socket, DEFAULT_SOCKET);
     assert_eq!(ok.ledger, DEFAULT_LEDGER);
+    assert!(Policy::parse(&format!(
+        "mapped_uid = 100000\nimage = \"{img}\"\ntarget = \"gpu-node-1\"\nfloor_kb = 0\n"
+    ))
+    .is_err());
 
     assert!(Policy::parse(&format!(
         "mapped_uid = 100000\nimage = \"{img}\"\ntarget = \"../bad\"\n"

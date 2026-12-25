@@ -121,8 +121,7 @@ struct Policy {
     socket: String,
     #[serde(default = "default_ledger")]
     ledger: String,
-    #[serde(default = "default_floor")]
-    floor_kb: u64,
+    floor_kb: Option<u64>,
 }
 fn default_owner() -> String {
     DEFAULT_OWNER.into()
@@ -133,14 +132,11 @@ fn default_socket() -> String {
 fn default_ledger() -> String {
     DEFAULT_LEDGER.into()
 }
-fn default_floor() -> u64 {
-    16_000_000
-}
 impl Policy {
     fn parse(raw: &str) -> Result<Self, String> {
         let policy: Self = toml::from_str(raw).map_err(|_| "invalid guest config")?;
         if policy.mapped_uid < 65536
-            || policy.floor_kb == 0
+            || policy.floor_kb == Some(0)
             || !crate::config::is_safe_target_token(&policy.target)
             || !is_safe_guest_owner(&policy.owner)
             || !is_safe_socket_path(&policy.socket)

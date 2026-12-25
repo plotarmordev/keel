@@ -53,9 +53,40 @@ fn host_guard_uses_memavailable_not_free_or_cgroup() {
         ("MemAvailable: 40000000 MB", false),
         ("MemAvailable: bad kB", false),
     ] {
-        assert_eq!(above_floor(sample, default_floor()), safe);
+        assert_eq!(
+            above_floor(
+                &format!("MemTotal: 64000000 kB\n{sample}"),
+                Some(16_000_000)
+            ),
+            safe
+        );
     }
-    assert!(!above_floor("MemAvailable: 17000000 kB", 18_000_000));
+}
+
+#[test]
+fn emergency_floor_tracks_capacity_and_fails_closed_on_corrupt_totals() {
+    for total in [16_000_000, 32_000_000, 128_000_000, 275_000_000u64] {
+        let safe = |free| {
+            above_floor(
+                &format!("MemTotal: {total} kB\nMemAvailable: {free} kB"),
+                None,
+            )
+        };
+        let boundary = total * 28 / 100;
+        assert!(safe(boundary));
+        assert!(!safe(boundary - 1));
+        assert!(!safe(total + 1));
+    }
+    assert!(!above_floor("MemAvailable: 20000000 kB", None));
+    assert!(!above_floor("MemTotal: 0 kB\nMemAvailable: 0 kB", None));
+}
+
+#[test]
+fn transient_pressure_stop_survives_recovery_until_removal() {
+    let stop = stop_reason(None, false, false, true);
+    assert!(stop == Some(End::OomGuard));
+    assert!(stop_reason(stop, true, false, true) == Some(End::OomGuard));
+    assert!(stop_reason(None, true, false, true).is_none());
 }
 #[test]
 fn indexed_vram_check_allows_unified_memory_but_not_partial_or_hidden_usage() {
