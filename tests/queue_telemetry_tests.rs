@@ -1486,14 +1486,35 @@ fn all_src_files_are_100_percent_model_engine_and_device_agnostic() {
     }
 }
 
+/// Counters from a 256 GiB Mac whose build jobs had filled 83 GB of file cache. The categories add
+/// up to 15 GB more than the machine has, so `total - used` reported 75.5 GB available.
+#[test]
+fn mac_available_ram_counts_file_cache_and_survives_overlapping_counters() {
+    const TOTAL: u64 = 274_877_906_944;
+    let vm_stat = |free: u64, file: u64| {
+        format!(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+             Pages free: {free}.\nPages active: 6549261.\nPages inactive: 7485895.\n\
+             Pages speculative: 29514.\nPages wired down: 685308.\nPages purgeable: 30052.\n\
+             File-backed pages: {file}.\nAnonymous pages: 8997453.\n\
+             Pages occupied by compressor: 2518775.\n"
+        )
+    };
+    let (used, avail) = parse_mac_vm_stat(&vm_stat(421_797, 5_067_217), TOTAL).unwrap();
+    assert!((avail - 90.4).abs() < 0.1, "{avail}");
+    assert!((used + avail - 274.9).abs() < 0.1);
+    // Reading files moves pages from free to cache; both can be handed out.
+    let (_, cached) = parse_mac_vm_stat(&vm_stat(21_797, 5_467_217), TOTAL).unwrap();
+    assert!((cached - avail).abs() < 1e-9);
+    // Never more than the machine has, and no guess when a counter is missing.
+    let (used, avail) = parse_mac_vm_stat(&vm_stat(u64::MAX, 1), TOTAL).unwrap();
+    assert!(used == 0.0 && (avail - 274.9).abs() < 0.1);
+    let partial = vm_stat(1, 1).replace("File-backed pages", "Other pages");
+    assert_eq!(parse_mac_vm_stat(&partial, TOTAL), None);
+}
+
 #[test]
 fn parsers_and_keel_run_sigterm_cleanup() {
-    let (used, avail) = parse_mac_vm_stat(
-        "page size of 16384 bytes\nPages wired down: 460000.\nAnonymous pages: 4900000.\nPages purgeable: 100000.\nPages occupied by compressor: 30000.\n",
-        274_877_906_944,
-    )
-    .unwrap();
-    assert!((used - 86.67).abs() < 1.0 && (avail - 188.2).abs() < 1.0);
     assert_eq!(
         parse_mac_ioreg_metal(
             "\"PerformanceStatistics\" = {\"Alloc system memory\"=55353802752,\"Device Utilization %\"=14}"

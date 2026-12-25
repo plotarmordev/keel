@@ -1,6 +1,8 @@
 //! Host memory telemetry and a fail-closed admission latch, separate from GPU/dashboard probes.
 use crate::config::{is_safe_ssh_host_token, KeelConfig, NodeConfig, NodeKind};
 use crate::queue::{is_valid_lease_id, read_reservation_entries};
+#[cfg(target_os = "macos")]
+use crate::telemetry::mac_available_bytes;
 use crate::telemetry::{atomic_write, ensure_state_dir};
 use crate::{bytes_to_gb, kib_to_gb};
 use serde::{Deserialize, Serialize};
@@ -497,15 +499,18 @@ fn mac_sample(at: i64) -> Option<Sample> {
     if result != 0 {
         return None;
     }
-    // Same physical usage definition as the fleet's vm_stat display.
-    let used = (u64::from(vm.internal_page_count.saturating_sub(vm.purgeable_count))
-        + u64::from(vm.wire_count)
-        + u64::from(vm.compressor_page_count))
-        * page_size as u64;
+    // Same definition as the vm_stat display, whose free count also leaves out speculative pages.
+    let available = mac_available_bytes(
+        vm.free_count.saturating_sub(vm.speculative_count).into(),
+        vm.external_page_count.into(),
+        vm.purgeable_count.into(),
+        page_size as u64,
+        total,
+    );
     Some(Sample::new(
         at,
         bytes_to_gb(total),
-        bytes_to_gb(total.saturating_sub(used)),
+        bytes_to_gb(available),
         pressure,
         Some(vm.swapouts.saturating_mul(page_size as u64)),
     ))

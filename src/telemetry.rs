@@ -539,48 +539,52 @@ fn count_live_tickets(tickets_dir: &Path) -> Option<usize> {
     Some(n)
 }
 
+/// RAM macOS can hand out without compressing or swapping: free pages, file cache, and purgeable
+/// memory. `free` excludes speculative pages, which are file cache already.
+///
+/// Added up directly. Subtracting anonymous, wired and compressed pages from the total counted
+/// some pages twice, which hid 15 GB of a busy 275 GB Mac and held jobs back for no reason.
+pub(crate) fn mac_available_bytes(
+    free: u64,
+    file_backed: u64,
+    purgeable: u64,
+    page_size: u64,
+    total_bytes: u64,
+) -> u64 {
+    free.saturating_add(file_backed)
+        .saturating_add(purgeable)
+        .saturating_mul(page_size)
+        .min(total_bytes)
+}
+
+/// `(used, available)` RAM in GB from `vm_stat` output; `None` unless every counter is present.
 pub fn parse_mac_vm_stat(vm_stat_out: &str, total_bytes: u64) -> Option<(f64, f64)> {
-    if vm_stat_out.trim().is_empty() || total_bytes == 0 {
+    if total_bytes == 0 {
         return None;
     }
-    let mut page_size: u64 = 16384;
-    let mut vals: HashMap<String, u64> = HashMap::new();
-    for line in vm_stat_out.lines() {
-        if let Some(idx) = line.find("page size of ") {
-            if let Some(ps) = line[idx + 13..]
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-            {
-                page_size = ps;
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if let Ok(n) = v.trim().trim_end_matches('.').parse::<u64>() {
-                vals.insert(k.trim().to_string(), n);
-            }
-        }
-    }
-    if vals.is_empty() {
-        return None;
-    }
-    let get = |k: &str| *vals.get(k).unwrap_or(&0);
-    let anon = get("Anonymous pages");
-    let used_pages = if anon > 0 {
-        anon.saturating_sub(get("Pages purgeable"))
-            .saturating_add(get("Pages wired down"))
-            .saturating_add(get("Pages occupied by compressor"))
-    } else {
-        get("Pages active")
-            .saturating_add(get("Pages wired down"))
-            .saturating_add(get("Pages occupied by compressor"))
+    let page_size = vm_stat_out
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |key: &str| -> Option<u64> {
+        vm_stat_out.lines().find_map(|line| {
+            let (name, count) = line.split_once(':')?;
+            (name.trim() == key)
+                .then(|| count.trim().trim_end_matches('.').parse().ok())
+                .flatten()
+        })
     };
-    let used_bytes = used_pages.saturating_mul(page_size).min(total_bytes);
-    Some((
-        bytes_to_gb(used_bytes),
-        bytes_to_gb(total_bytes.saturating_sub(used_bytes)),
-    ))
+    let available = mac_available_bytes(
+        pages("Pages free")?,
+        pages("File-backed pages")?,
+        pages("Pages purgeable")?,
+        page_size,
+        total_bytes,
+    );
+    Some((bytes_to_gb(total_bytes - available), bytes_to_gb(available)))
 }
 
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
