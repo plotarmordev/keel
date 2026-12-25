@@ -5,7 +5,8 @@ use keel::config::KeelConfig;
 use keel::cpu::CpuSnapshot;
 use keel::jobs::JobStore;
 use keel::queue::{daemon_tick, explain_lease, list_queue, LeaseState};
-use keel::telemetry::{KeelState, NodeSnapshot};
+use keel::status::{format_status_compact, format_status_wide};
+use keel::telemetry::{format_status_card, KeelState, NodeSnapshot};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -502,4 +503,66 @@ fn a_lease_inside_a_cpu_lease_is_refused_instead_of_waiting_for_its_parent() {
     assert!(inside("enqueue", &script).status.success());
     let sizes = rig.wait_for("the queued job", |_| fs::read_to_string(&sizes).ok());
     assert_eq!(sizes.trim(), "4 4");
+}
+
+#[test]
+fn status_reports_cores_once_per_host_and_only_when_known() {
+    let node = |name: &str, group: Option<&str>, cpu: Option<(u32, u32, f64)>| NodeSnapshot {
+        name: name.into(),
+        reachable: true,
+        ram_total_gb: Some(128.0),
+        ram_used_gb: Some(28.0),
+        ram_available_gb: Some(100.0),
+        host_group: group.map(String::from),
+        cpu: cpu.map(|(free, cores, load)| CpuSnapshot {
+            cores,
+            free,
+            load_1m: Some(load),
+            ..CpuSnapshot::default()
+        }),
+        ..NodeSnapshot::default()
+    };
+    let mut state: KeelState = serde_json::from_str(
+        r#"{"timestamp_utc":"","timestamp_epoch":0,"pause_windows":{},"nodes":[],"services":[],
+            "queue_total":0,"worth_it_24h":{"window_hours":24,"coverage_hours":0,"tokens_24h":0,
+            "cache_hit_pct_24h":null,"total_idle_ram_gb_hours_24h":0,"tokens_per_kwh":null,
+            "by_node":[]}}"#,
+    )
+    .unwrap();
+    state.nodes = vec![
+        node("mac", None, Some((22, 36, 14.4))),
+        node("gpu0", Some("box"), Some((10, 20, 3.0))),
+        node("gpu1", Some("box"), Some((10, 20, 3.0))),
+        node("old", None, None),
+    ];
+    let compact = format_status_compact(&state);
+    assert!(compact.starts_with("Keel: 300.0/384.0 GB free | CPU: 32/56 cores free | Queue: 0\n"));
+    assert!(
+        compact.contains("free · 22/36 cores free, load 14\n"),
+        "{compact}"
+    );
+    let wide = format_status_wide(&state);
+    assert!(
+        wide.contains("384.0 GB  |  Free CPU: 32 / 56 cores  |  Queue"),
+        "{wide}"
+    );
+    let card = format_status_card(&state);
+    assert_eq!(card.lines().count(), 6);
+    assert!(
+        card.contains("- mac 100/128 GB free, 22/36 cores free, load 14 ("),
+        "{card}"
+    );
+
+    for n in &mut state.nodes {
+        n.cpu = None;
+    }
+    let old = [
+        format_status_compact(&state),
+        format_status_wide(&state),
+        format_status_card(&state),
+        serde_json::to_string(&state).unwrap(),
+    ];
+    assert!(old
+        .iter()
+        .all(|text| !text.contains("cores") && !text.contains("cpu")));
 }

@@ -4686,6 +4686,17 @@ mod tests {
     }
 
     #[test]
+    fn remote_command_is_unchanged_unless_the_job_runs_nice() {
+        let cmd = ["python3".to_string(), "my job.py".to_string()];
+        let line = |nice| remote_scope_cmd("keel-x.scope", " --setenv=A=1", nice, &cmd);
+        assert_eq!(
+            line(false),
+            "systemd-run --user --scope --unit keel-x --setenv=A=1 --collect -- python3 'my job.py'"
+        );
+        assert!(line(true).ends_with(" --collect -- nice -n 10 python3 'my job.py'"));
+    }
+
+    #[test]
     fn remote_deadline_preserves_unlimited_and_cannot_wrap() {
         let start = 1_000_000;
         assert_eq!(lease_deadline(start, 0), i64::MAX);

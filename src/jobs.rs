@@ -598,6 +598,23 @@ mod tests {
     }
 
     #[test]
+    fn a_record_mentions_cores_only_when_the_job_reserves_some() {
+        let mut rec = record(JobState::Queued);
+        let plain = serde_json::to_value(&rec).unwrap();
+        assert!(plain.get("cpu").is_none());
+        assert!(serde_json::from_value::<JobRecord>(plain)
+            .unwrap()
+            .cpu
+            .is_none());
+        rec.cpu = CpuRequest::Auto;
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(
+            serde_json::from_str::<JobRecord>(&json).unwrap().cpu,
+            rec.cpu
+        );
+    }
+
+    #[test]
     fn live_or_spawning_waiters_are_never_touched() {
         let rec = record(JobState::Queued);
         for liveness in [Liveness::Alive, Liveness::Spawning] {
