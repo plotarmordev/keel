@@ -4,7 +4,7 @@
 use keel::config::KeelConfig;
 use keel::cpu::CpuSnapshot;
 use keel::jobs::JobStore;
-use keel::queue::{daemon_tick, explain_lease, list_queue, LeaseState};
+use keel::queue::{daemon_tick, explain_lease, list_queue, release_lease, LeaseState};
 use keel::status::{format_status_compact, format_status_wide};
 use keel::telemetry::{format_status_card, KeelState, NodeSnapshot};
 use std::collections::{BTreeSet, HashMap};
@@ -323,6 +323,30 @@ fn cores_stay_reserved_until_an_orphaned_job_exits() {
     let end = journal.find("end victim").expect("victim finished");
     assert!(end < journal.find("start next").unwrap(), "{journal}");
     rig.finish("next");
+}
+
+#[test]
+fn a_cpu_only_run_can_be_released_while_it_runs_or_waits() {
+    let mut rig = Rig::new(&[("node-a", "host-a", 8)]);
+    rig.run("runs", "node-a", "6");
+    rig.wait_started("runs");
+    rig.run("waits", "node-a", "6");
+    rig.wait_refused("waits", "CPU budget");
+    for name in ["waits", "runs"] {
+        let i = rig.running.iter().position(|(n, _)| n == name).unwrap();
+        let (_, mut child) = rig.running.swap_remove(i);
+        let want = if name == "runs" {
+            LeaseState::Active
+        } else {
+            LeaseState::Queued
+        };
+        let rows = list_queue(&rig.cfg).unwrap();
+        let row = rows.iter().find(|e| e.state == want).unwrap();
+        release_lease(&rig.cfg, &row.id).unwrap();
+        let status = rig.wait_for("the released run to exit", |_| child.try_wait().unwrap());
+        assert_eq!(status.code(), Some(keel::queue::EXIT_SIGNAL), "{name}");
+    }
+    assert!(list_queue(&rig.cfg).unwrap().is_empty());
 }
 
 #[test]

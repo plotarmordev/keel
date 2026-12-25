@@ -588,10 +588,11 @@ pub(crate) fn snapshot(
     })
 }
 
-/// Could `request` start on `target` now, going by the last snapshot and the live queue?
+/// Could `lease` start on `target` now, going by the last snapshot and the live queue?
 pub(crate) fn fits_now(
     cfg: &KeelConfig,
     target: &str,
+    lease: &str,
     request: CpuRequest,
     state: Option<&KeelState>,
 ) -> bool {
@@ -605,9 +606,9 @@ pub(crate) fn fits_now(
     let Some(pool) = CpuPool::new(cfg, node, reading) else {
         return false;
     };
-    let queue = host_queue(cfg, node);
-    let claimed = queue
+    let claimed = host_queue(cfg, node)
         .iter()
+        .filter(|t| t.lease_id.as_deref() != Some(lease))
         .fold(0u32, |sum, t| sum.saturating_add(t.cpu.cores()));
     request
         .resolve(pool.schedulable)

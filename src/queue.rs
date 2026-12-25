@@ -2475,7 +2475,7 @@ fn acquire_auto(
         let mut won = None;
         let fits: Vec<bool> = candidates
             .iter()
-            .map(|t| cpu::fits_now(cfg, t, prep.cpu, state.as_ref()))
+            .map(|t| cpu::fits_now(cfg, t, &prep.lease_id, prep.cpu, state.as_ref()))
             .collect();
         for i in rank_candidates(cfg, &candidates, &fits, &free_gb) {
             if let Some(code) = prep.queue_exit() {
