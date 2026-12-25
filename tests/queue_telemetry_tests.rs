@@ -557,7 +557,21 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
     let lock_root = cfg.effective_lock_dir();
     ensure_target_layout(lock_root, None, "gpu-1").unwrap();
 
-    // Hold gpu-1 with a short active job so the enqueued job must wait in the unified queue.
+    let wait_until = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Hold gpu-1 until released so the enqueued job must wait in the unified queue.
+    let (held, release) = (tmp.path().join("held"), tmp.path().join("release"));
+    let hold = format!(
+        "touch \"{}\"; until [ -e \"{}\" ]; do sleep 0.05; done",
+        held.display(),
+        release.display()
+    );
     let cfg_h = cfg.clone();
     let holder_thread = std::thread::spawn(move || {
         run_lease(
@@ -565,12 +579,12 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
             &base_run_opts(
                 vec!["gpu-1".into()],
                 "active-holder",
-                vec!["/bin/sleep".into(), "0.5".into()],
+                vec!["/bin/sh".into(), "-c".into(), hold],
             ),
         )
         .unwrap()
     });
-    std::thread::sleep(Duration::from_millis(120));
+    wait_until("the holder to start", &|| held.exists());
 
     let marker = tmp.path().join("enqueued-done.txt");
     let mut enq = base_enqueue_opts(
@@ -600,11 +614,14 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
     })
     .unwrap();
 
-    // Immediately visible in the ONE unified flock queue (no separate pending/ or claims/ dirs).
-    let q = list_queue(&cfg).unwrap();
-    assert!(q.iter().any(|e| e.id == lease_id && e.source == "flock"));
+    // Visible in the ONE unified flock queue (no separate pending/ or claims/ dirs).
+    wait_until("the enqueued job to line up", &|| {
+        let q = list_queue(&cfg).unwrap();
+        q.iter().any(|e| e.id == lease_id && e.source == "flock")
+    });
     assert!(!lock_root.join("claims").exists());
     assert!(!lock_root.join("pending").exists());
+    fs::write(&release, "").unwrap();
 
     assert_eq!(holder_thread.join().unwrap(), 0);
     assert_eq!(waiter_handle.join().unwrap().unwrap(), 0);
