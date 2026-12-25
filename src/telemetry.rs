@@ -1133,7 +1133,7 @@ fn detect_mac_external_gpu_apps_impl(
 
     let mut apps = Vec::new();
     let my_pid = std::process::id();
-    for (pid, _, pgid, rss_kib, args) in rows {
+    for &(pid, _, pgid, rss_kib, ref args) in &rows {
         if pid == my_pid || resident_patterns.iter().any(|p| args.contains(p)) {
             continue;
         }
@@ -1144,16 +1144,15 @@ fn detect_mac_external_gpu_apps_impl(
         {
             continue;
         }
-        let short = args
-            .split_whitespace()
-            .next()
-            .unwrap_or("gpu-proc")
-            .rsplit('/')
-            .next()
-            .unwrap_or("gpu-proc")
-            .to_string();
+        let short = command_name(args).to_string();
         let is_leased = lease.is_some()
             && (leased_pids.contains(&pid) || (pgid > 1 && leased_pids.contains(&pgid)));
+        // Leased rows keep their attribution. An unleased row only counts as external when its
+        // own command line is local GPU work, not Keel itself, a remote client or a reference to
+        // work that runs elsewhere.
+        if !is_leased && runs_only_remote_work(pid, args, &low, gpu_hints, has_ppid, &rows) {
+            continue;
+        }
         let attribution = if is_leased {
             lease
                 .map(|l| l.owner.clone())
@@ -1197,6 +1196,222 @@ fn detect_mac_external_gpu_apps_impl(
         }
     }
     (apps, None)
+}
+
+/// One `ps -axo pid,ppid,pgid,rss,args` row.
+type PsRow = (u32, u32, u32, u64, String);
+
+/// argv[0] names of the Keel CLI itself (`fleet` is its legacy symlink alias). Keel only
+/// supervises — local jobs run under its lease, remote jobs elsewhere — so an unleased Keel
+/// process is never an external GPU workload.
+const KEEL_CLI_NAMES: &[&str] = &["keel", "fleet"];
+/// Remote-shell and file-transfer clients: their command line only names remote commands or paths.
+const REMOTE_CLIENT_NAMES: &[&str] = &["ssh", "scp", "sftp", "rsync"];
+/// Shells whose `-c` argument is a command line.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh",
+];
+/// Wrappers that pass the rest of the command line through to the program they start.
+const PASS_THROUGH_NAMES: &[&str] = &[
+    "env",
+    "nohup",
+    "nice",
+    "sudo",
+    "time",
+    "exec",
+    "command",
+    "builtin",
+    "noglob",
+    "caffeinate",
+    "setsid",
+];
+/// Agent CLIs that only run GPU work through the child commands they start.
+const AGENT_NAMES: &[&str] = &["omp", "claude", "codex", "agy"];
+/// Shell control operators and reserved words after which the next word starts a new command.
+const COMMAND_SEPARATORS: &[&str] = &[
+    "&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "{", "}", "!", "if", "then", "elif", "else",
+    "while", "until", "for", "do", "done", "case", "esac", "fi",
+];
+
+fn is_keel_or_remote_client(name: &str) -> bool {
+    KEEL_CLI_NAMES.contains(&name) || REMOTE_CLIENT_NAMES.contains(&name)
+}
+
+/// Basename of the first word of a `ps` command line.
+fn command_name(args: &str) -> &str {
+    args.split_whitespace()
+        .next()
+        .unwrap_or("gpu-proc")
+        .rsplit('/')
+        .next()
+        .unwrap_or("gpu-proc")
+}
+
+fn is_launcher(name: &str) -> bool {
+    SHELL_NAMES.contains(&name) || PASS_THROUGH_NAMES.contains(&name) || AGENT_NAMES.contains(&name)
+}
+
+/// Whether an unleased row that matches a GPU hint still runs nothing on the local GPU: it is
+/// Keel, a remote client or an agent CLI itself (each only starts other processes, which are
+/// judged on their own rows), every hint sits inside a Keel or remote-client command line
+/// embedded in its arguments, or it is a shell or wrapper whose live descendants are only those.
+fn runs_only_remote_work(
+    pid: u32,
+    args: &str,
+    low: &str,
+    gpu_hints: &[String],
+    has_ppid: bool,
+    rows: &[PsRow],
+) -> bool {
+    let name = command_name(args);
+    if is_keel_or_remote_client(name) || AGENT_NAMES.contains(&name) {
+        return true;
+    }
+    // Blank out the embedded Keel / remote-client command lines and look for a surviving hint.
+    let mut masked = low.as_bytes().to_vec();
+    for (start, end) in remote_command_spans(args) {
+        masked[start..end].fill(b' ');
+    }
+    let hint_survives = gpu_hints.iter().any(|h| {
+        let h = h.to_ascii_lowercase();
+        h.is_empty() || masked.windows(h.len()).any(|w| w == h.as_bytes())
+    });
+    !hint_survives || (has_ppid && launcher_runs_only_remote_work(pid, args, rows))
+}
+
+/// Byte spans of a flat `ps` command line (`ps -o args=`) that are Keel or remote-client
+/// command lines.
+///
+/// `ps` joins arguments with single spaces, so quoting is lost and the line is traced word by
+/// word: a command starts at the first word, after a shell separator, after a launcher's `--`
+/// or after a shell's `-c`, skipping `NAME=value` prefixes and pass-through wrappers. A Keel or
+/// remote-client command then extends to the next separator. Words behind a separator that was
+/// quoted on the remote side (`ssh host 'cd x && serve --gpu 0'`) stay outside every span.
+fn remote_command_spans(args: &str) -> Vec<(usize, usize)> {
+    let mut words: Vec<(usize, usize)> = Vec::new(); // [start, end) of each word
+    let mut start = None;
+    for (i, ch) in args.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                words.push((s, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        words.push((s, args.len()));
+    }
+    let word = |k: usize| &args[words[k].0..words[k].1];
+
+    let mut spans = Vec::new();
+    let mut k = 0; // first word of the command being traced
+    while k < words.len() {
+        let first = k;
+        k = command_word(args, &words, k);
+        if k >= words.len() {
+            break;
+        }
+        let name = command_name(word(k));
+        if is_keel_or_remote_client(name) {
+            let end = (k + 1..words.len())
+                .find(|&j| COMMAND_SEPARATORS.contains(&word(j)))
+                .unwrap_or(words.len());
+            let stop = if end < words.len() {
+                words[end].0
+            } else {
+                args.len()
+            };
+            spans.push((words[first].0, stop));
+            k = end + 1;
+            continue;
+        }
+        let is_boundary = |j: usize| {
+            COMMAND_SEPARATORS.contains(&word(j))
+                || (is_launcher(name) && word(j) == "--")
+                || (SHELL_NAMES.contains(&name) && is_shell_command_flag(word(j)))
+        };
+        let Some(next) = (k + 1..words.len()).find(|&j| is_boundary(j)) else {
+            break;
+        };
+        k = next + 1;
+    }
+    spans
+}
+
+/// Index of the word commanding the command that starts at `k`, behind `NAME=value` prefixes
+/// and pass-through wrappers together with their options.
+fn command_word(args: &str, words: &[(usize, usize)], mut k: usize) -> usize {
+    let word = |k: usize| &args[words[k].0..words[k].1];
+    while k < words.len() {
+        if is_env_assignment(word(k)) {
+            k += 1;
+        } else if PASS_THROUGH_NAMES.contains(&command_name(word(k))) {
+            k += 1;
+            while k < words.len() && word(k).starts_with('-') && word(k) != "--" {
+                k += 1;
+            }
+            if k < words.len() && word(k) == "--" {
+                k += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+/// `NAME=value` prefix of a command.
+fn is_env_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            let mut bytes = name.bytes();
+            matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        None => false,
+    }
+}
+
+/// A shell's command-line flag, also clustered with others (`bash -lc`).
+fn is_shell_command_flag(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.starts_with('-')
+            && flags.contains('c')
+            && flags.bytes().all(|b| b.is_ascii_alphabetic())
+    })
+}
+
+/// Whether a launcher (shell, wrapper or agent CLI) is running nothing but remote work right
+/// now: every live descendant is a Keel process, a remote client or another such launcher, with
+/// at least one Keel or remote client among them. Settles hint text that `ps` flattened behind
+/// a quoted `&&`.
+fn launcher_runs_only_remote_work(pid: u32, args: &str, rows: &[PsRow]) -> bool {
+    if !is_launcher(command_name(args)) {
+        return false;
+    }
+    let mut pending = vec![pid];
+    let mut seen: HashSet<u32> = [pid].into_iter().collect();
+    let mut saw_remote = false;
+    while let Some(parent) = pending.pop() {
+        for &(child, child_ppid, _, _, ref child_args) in rows {
+            if child_ppid != parent || !seen.insert(child) {
+                continue;
+            }
+            let name = command_name(child_args);
+            let is_keel = KEEL_CLI_NAMES.contains(&name);
+            if REMOTE_CLIENT_NAMES.contains(&name) {
+                saw_remote = true;
+            } else if is_keel || is_launcher(name) {
+                // Keel only supervises, so keep walking into whatever it or a launcher started.
+                saw_remote |= is_keel;
+                pending.push(child);
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_remote
 }
 
 async fn http_get_text(

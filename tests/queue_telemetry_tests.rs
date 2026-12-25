@@ -765,6 +765,235 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
     }
 }
 
+/// `ps -axo pid=,ppid=,pgid=,rss=,args=` rows whose GPU hint text belongs to Keel itself, a
+/// remote client or a launcher running one for another node.
+#[test]
+fn mac_external_detection_ignores_keel_and_remote_client_command_lines() {
+    let hints: Vec<String> = [
+        "--gpu",
+        "vllm",
+        "llama-server",
+        "mlx_lm",
+        "ollama",
+        "sglang",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+
+    // Agent wrapper -> `keel run` -> ssh, a `zsh -c` chain of scp/rsync/ssh/keel, wrapped
+    // clients and the `fleet` symlink alias.
+    let remote_only = "\
+9001 1 9001 1048576 /usr/local/bin/omp worker --source /tmp/agent/shell.sh -- KEEL_CONFIG=/x/fleet.toml /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9002 9001 9002 9120 /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9003 9002 9002 4048 ssh gpu-node-1 cd /tmp/x && vllm serve m --gpu 0\n\
+9004 1 9004 3264 zsh -c scp gpu-node-1:/tmp/a.log /tmp/a.log && rsync -az /tmp/repo/ gpu-node-1:/tmp/repo/ && ssh gpu-node-1 cd /tmp/repo && KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 llama-server --port 8000 && scp gpu-node-1:/tmp/b.log /tmp/b.log\n\
+9005 1 9005 1048576 nohup ssh gpu-node-1 ollama serve\n\
+9006 1 9006 1048576 env KEEL_CONFIG=/x/keel.toml /usr/local/bin/fleet run --node gpu-node-1 --gpu exclusive -- ssh gpu-node-1 sglang serve\n\
+9007 1 9007 1048576 ssh gpu-node-1 sglang serve --port 8000\n";
+    let (apps, reason) = detect(remote_only);
+    assert!(
+        apps.is_empty(),
+        "remote-only rows must not be listed: {apps:?}"
+    );
+    assert!(
+        reason.is_none(),
+        "remote work must not fence the Mac: {reason:?}"
+    );
+
+    // Without a process tree the rows above are still cleared whenever every hint sits inside a
+    // Keel / remote-client command line. The wrapper's hint sits behind a quoted `&&`, so there
+    // it needs its live remote child: with none running it stays flagged.
+    let treeless = "\
+9002 9002 9120 /usr/local/bin/keel run --node gpu-node-1 --ram 65 --gpu exclusive -- ssh gpu-node-1 vllm serve\n\
+9003 9002 4048 ssh gpu-node-1 vllm serve\n\
+9004 9004 3264 zsh -c scp gpu-node-1:/tmp/a.log /tmp/a.log && ssh gpu-node-1 cd /tmp/repo && KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node gpu-node-1 --gpu exclusive -- ssh gpu-node-1 llama-server --port 8000\n\
+9007 9007 1048576 ssh gpu-node-1 sglang serve\n";
+    let (apps, reason) = detect_mac_external_gpu_apps(
+        treeless,
+        &[],
+        &hints,
+        None,
+        Some(0.0),
+        Some(10.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+    let (apps, reason) =
+        detect("9100 1 9100 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && vllm serve m\n");
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9100]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9100, 1.1 GB)")
+    );
+}
+
+/// Zero false negatives: the engine's own row and any launcher currently running it stay
+/// external, next to remote commands or not.
+#[test]
+fn mac_external_detection_still_flags_local_gpu_work() {
+    let hints: Vec<String> = ["vllm", "ollama", "mlx_lm", "llama-server"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let ps = "\
+9100 1 9100 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && vllm serve m\n\
+9101 9100 9101 2097152 vllm serve m\n\
+9102 1 9102 1048576 sh -c cd /opt && ollama serve\n\
+9103 9102 9103 1048576 ollama serve\n\
+9104 1 9104 4194304 python3 -m mlx_lm.server --model m\n\
+9105 1 9105 4194304 /usr/local/bin/llama-server --model m\n\
+9106 1 9106 1048576 zsh -c ssh gpu-node-1 cd /tmp/x && ollama serve\n";
+    let (apps, reason) = detect(ps);
+    assert_eq!(apps.len(), 7, "every local GPU row is listed: {apps:?}");
+    assert!(apps
+        .iter()
+        .all(|a| !a.leased && a.attribution == "external/manual"));
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9100, 1.1 GB)")
+    );
+
+    // A local engine backgrounded next to a live remote client is still external.
+    let (apps, reason) = detect(
+        "9110 1 9110 1048576 zsh -c ollama serve & ssh gpu-node-1 cd /tmp/x\n\
+         9111 9110 9111 2097152 ollama serve\n\
+         9112 9110 9112 4048 ssh gpu-node-1 cd /tmp/x\n",
+    );
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9110, 9111]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9110, 1.1 GB)")
+    );
+
+    // A launcher running a local Keel job is not "remote" either: its own local hint text counts.
+    let (apps, reason) = detect(
+        "9120 1 9120 1048576 zsh -c cd /opt/vllm && keel run --node mac-local --gpu none -- ./train\n\
+         9121 9120 9121 9120 keel run --node mac-local --gpu none -- ./train\n\
+         9122 9121 9122 1048576 ./train\n",
+    );
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9120]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process zsh (pid 9120, 1.1 GB)")
+    );
+
+    // `--` only opens a command for launchers: an engine's own arguments never hide a hint.
+    let (apps, reason) = detect("9130 1 9130 1048576 ./engine -- ssh gpu-node-1 ollama serve\n");
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9130]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process engine (pid 9130, 1.1 GB)")
+    );
+}
+
+/// An agent CLI never runs GPU work itself, so a hint in its own arguments (a prompt or model
+/// name naming an engine) is not a workload, with or without benign children; the engine it
+/// starts is caught on its own row.
+#[test]
+fn mac_external_detection_ignores_agent_cli_rows_but_not_their_gpu_children() {
+    let hints: Vec<String> = ["vllm", "mlx_lm"].iter().map(|s| s.to_string()).collect();
+    let detect = |ps: &str| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            None,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let omp = "9200 1 9200 1048576 /usr/local/bin/omp acp --model vllm/m\n";
+
+    let (apps, reason) = detect(omp);
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+    let (apps, reason) = detect(&format!("{omp}9201 9200 9201 1024 tee /tmp/tool.log\n"));
+    assert!(apps.is_empty() && reason.is_none(), "{apps:?} {reason:?}");
+
+    let (apps, reason) = detect(&format!(
+        "{omp}9202 9200 9202 4194304 python3 -m mlx_lm.server --model m\n"
+    ));
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [9202]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process python3 (pid 9202, 4.3 GB)")
+    );
+}
+
+/// A local Keel job keeps its lease attribution; without a lease on record only its child is the
+/// external workload, never the Keel supervisor or the shell that started it.
+#[test]
+fn mac_external_detection_keeps_local_keel_lease_attribution() {
+    let hints: Vec<String> = ["--gpu", "mlx_lm"].iter().map(|s| s.to_string()).collect();
+    let ps = "\
+4000 1 4000 3264 zsh -c KEEL_CONFIG=/x/keel.toml /usr/local/bin/keel run --node mac-local --gpu exclusive -- python -m mlx_lm.server\n\
+5000 4000 5000 10240 /usr/local/bin/keel run --node mac-local --gpu exclusive -- python -m mlx_lm.server\n\
+5050 5000 5050 2097152 python -m mlx_lm.server --model m\n";
+    let lease = ActiveLeaseSummary {
+        target: "mac-local".into(),
+        owner: "worker-a".into(),
+        source: "flock".into(),
+        gpu_mode: GpuMode::Exclusive,
+        ram_gb: 16.0,
+        pid: Some(5000),
+        child_pid: Some(5050),
+        active_pids: vec![5000, 5050],
+        lease_id: Some("keel-0123456789abcdef".into()),
+        cmd_hint: None,
+        waiting_tickets: 0,
+    };
+    let detect = |lease: Option<&ActiveLeaseSummary>| {
+        detect_mac_external_gpu_apps_with_tree(
+            ps,
+            &[],
+            &hints,
+            lease,
+            Some(0.0),
+            Some(10.0),
+            32.0,
+            false,
+        )
+    };
+    let (apps, reason) = detect(Some(&lease));
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [5000, 5050]);
+    assert!(apps.iter().all(|a| a.leased && a.attribution == "worker-a"));
+    assert!(reason.is_none(), "{reason:?}");
+
+    let (apps, reason) = detect(None);
+    assert_eq!(apps.iter().map(|a| a.pid).collect::<Vec<_>>(), [5050]);
+    assert_eq!(
+        reason.as_deref(),
+        Some("external/manual GPU process python (pid 5050, 2.1 GB)")
+    );
+}
+
 #[test]
 fn no_preflight_respects_custom_node_ram_without_hardcoded_constants() {
     let (_tmp, mut cfg) = temp_config();
