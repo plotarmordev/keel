@@ -242,7 +242,7 @@ fn peak(journal: &str) -> usize {
 
 #[test]
 fn ten_worker_burst_fills_the_budget_exactly_and_refills_one_for_one() {
-    // 36 cores leave 30 schedulable: exactly five 6-core jobs. Without the reserve six would fit.
+    // 36 cores leave 32 schedulable: exactly five 6-core jobs. Without the reserve six would fit.
     const FIT: usize = 5;
     let mut rig = Rig::new(&[("node-a", "host-a", 36)]);
     let names: Vec<String> = (0..10).map(|i| format!("w{i}")).collect();
@@ -395,7 +395,7 @@ fn a_queued_job_follows_its_host_to_a_smaller_size_and_keeps_its_place() {
     rig.run("blocker", "node-a", "4");
     rig.wait_started("blocker");
     rig.run("all", "node-a", "all");
-    rig.wait_refused("all", "30 cores wanted");
+    rig.wait_refused("all", "32 cores wanted");
     rig.run("late", "node-a", "2");
     rig.wait_refused("late", "CPU budget");
     let place = |r: &Rig| {
@@ -404,9 +404,9 @@ fn a_queued_job_follows_its_host_to_a_smaller_size_and_keeps_its_place() {
         (row.id.clone(), row.queued_at, row.cpu.to_string())
     };
     let (id, queued_at, _) = place(&rig);
-    // Thirty cores are never coming back: 17 is all of this host now.
+    // Those 32 cores are never coming back: 18 is all of this host now.
     rig.nodes[0].cores = 20;
-    let resized = (id, queued_at, "17".to_string());
+    let resized = (id, queued_at, "18".to_string());
     rig.wait_for("the ticket to shrink", |r| {
         (place(r) == resized).then_some(())
     });
@@ -488,8 +488,8 @@ fn a_job_learns_its_cores_and_runs_behind_interactive_work() {
     let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
     let batch = own.max(10);
     assert_eq!(run(&["--cpu", "8"]).1, format!("8 8 3 8 {batch}"));
-    assert_eq!(run(&["--cpu", "auto"]).1, format!("7 7 3 7 {batch}"));
-    assert_eq!(run(&["--cpu", "all"]).1, format!("30 30 3 30 {batch}"));
+    assert_eq!(run(&["--cpu", "auto"]).1, format!("8 8 3 8 {batch}"));
+    assert_eq!(run(&["--cpu", "all"]).1, format!("32 32 3 32 {batch}"));
     assert_eq!(
         run(&["--cpu", "8", "--prio", "p0"]).1,
         format!("8 8 3 8 {own}")
@@ -499,9 +499,9 @@ fn a_job_learns_its_cores_and_runs_behind_interactive_work() {
     assert_eq!(run(&[]).1, format!("3  {own}"));
     assert!(!rig.path("locks/node-a/state/cpu").exists());
 
-    let (ok, _, err) = run(&["--cpu", "31"]);
+    let (ok, _, err) = run(&["--cpu", "33"]);
     assert!(
-        !ok && err.contains("31 cores can never fit on node-a"),
+        !ok && err.contains("33 cores can never fit on node-a"),
         "{err}"
     );
     for bad in ["2.5", "-1", "many"] {

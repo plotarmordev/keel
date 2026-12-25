@@ -171,9 +171,10 @@ keel run --node local --gpu none \
 | `auto` | A quarter of what leases may hold, so four such jobs fit |
 | `all` | Everything leases may hold |
 
-Keel detects the core count and keeps 15% of it free for your desktop: 2 of 8
-cores, 3 of 20 or 6 of 36. Set `min_free_cpu_pct`, `min_free_cpu_cores` (takes
-precedence) or `cpu_cores`, an upper limit, per node.
+Keel detects the core count and keeps 10% of it free for your desktop, but at
+least two cores: 2 of 8 or 20 cores, 4 of 36. Set `min_free_cpu_pct`,
+`min_free_cpu_cores` (takes precedence) or `cpu_cores`, an upper limit, per
+node.
 
 - **Order is strict.** A small job never passes a larger one that is waiting
   for cores. A job held back by a GPU or RAM doesn't block the line. RAM itself

@@ -53,12 +53,14 @@ fn capacity_follows_the_host_and_its_limits() {
     for (cores, all, auto) in [
         (1, 1, 1),
         (2, 1, 1),
-        (4, 3, 1),
+        (3, 1, 1),
+        (4, 2, 1),
         (8, 6, 1),
         (10, 8, 2),
-        (20, 17, 4),
-        (36, 30, 7),
-        (128, 108, 27),
+        (20, 18, 4),
+        (21, 18, 4),
+        (36, 32, 8),
+        (128, 115, 28),
     ] {
         let pool = node_pool(cores, |_| ());
         assert_eq!(pool.schedulable, all, "{cores} cores");
@@ -75,8 +77,12 @@ fn capacity_follows_the_host_and_its_limits() {
         36
     );
     assert_eq!(
-        node_pool(36, |n| n.min_free_cpu_cores = Some(4)).schedulable,
-        32
+        node_pool(36, |n| n.min_free_cpu_pct = Some(15.0)).schedulable,
+        30
+    );
+    assert_eq!(
+        node_pool(36, |n| n.min_free_cpu_cores = Some(1)).schedulable,
+        35
     );
     assert_eq!(
         node_pool(4, |n| n.min_free_cpu_cores = Some(99)).schedulable,
@@ -340,7 +346,7 @@ impl Job {
 }
 
 /// Schedulable cores of an 8-, a 20- and a 36-core host.
-const CAPS: [u32; 3] = [6, 17, 30];
+const CAPS: [u32; 3] = [6, 18, 32];
 
 struct World {
     jobs: Vec<Job>,

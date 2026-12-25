@@ -494,7 +494,8 @@ pub struct NodeConfig {
     pub memory_log_dir: Option<PathBuf>,
     /// Upper limit on the cores Keel counts on this host (default: all it detects).
     pub cpu_cores: Option<u32>,
-    /// Cores kept free of `--cpu` leases: 15% of the host by default; a core count takes precedence.
+    /// Cores kept free of `--cpu` leases: 10% of the host by default, at least two; a core count
+    /// takes precedence.
     pub min_free_cpu_pct: Option<f64>,
     pub min_free_cpu_cores: Option<u32>,
     pub gpu_wired_limit_gb: Option<f64>,
@@ -504,7 +505,9 @@ pub struct NodeConfig {
 }
 
 pub(crate) const DEFAULT_FREE_RAM_PCT: u8 = 28;
-const DEFAULT_FREE_CPU_PCT: f64 = 15.0;
+const DEFAULT_FREE_CPU_PCT: f64 = 10.0;
+/// Ten percent of a small host is less than one busy desktop app.
+const DEFAULT_FREE_CPU_CORES: u32 = 2;
 
 impl NodeConfig {
     pub(crate) fn memory_floor(&self, total_gb: f64) -> f64 {
@@ -518,10 +521,10 @@ impl NodeConfig {
     }
 
     pub(crate) fn cpu_reserve(&self, cores: u32) -> u32 {
-        self.min_free_cpu_cores.unwrap_or_else(|| {
-            let pct = self.min_free_cpu_pct.unwrap_or(DEFAULT_FREE_CPU_PCT);
-            (f64::from(cores) * pct / 100.0).ceil() as u32
-        })
+        let share = |pct: f64| (f64::from(cores) * pct / 100.0).ceil() as u32;
+        self.min_free_cpu_cores
+            .or(self.min_free_cpu_pct.map(share))
+            .unwrap_or_else(|| share(DEFAULT_FREE_CPU_PCT).max(DEFAULT_FREE_CPU_CORES))
     }
 
     pub(crate) fn memory_cooldown(&self) -> u64 {
