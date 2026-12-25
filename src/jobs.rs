@@ -10,6 +10,7 @@
 //! launched, and a `running` job whose waiter died is reported as failed, never re-run.
 
 use crate::config::{KeelConfig, Priority};
+use crate::cpu::CpuRequest;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
 use crate::telemetry::{atomic_write, proc_identity, resolve_lock_gid, safe_group_perms};
@@ -78,6 +79,8 @@ pub struct JobRecord {
     pub notify_target: Option<String>,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub priority: Priority,
     pub max_secs: u64,
     pub timeout_secs: u64,
@@ -564,6 +567,7 @@ mod tests {
             notify_target: None,
             gpu_mode: GpuMode::Exclusive,
             ram_gb: 0.0,
+            cpu: Default::default(),
             priority: Priority::P2,
             max_secs: 60,
             timeout_secs: 0,

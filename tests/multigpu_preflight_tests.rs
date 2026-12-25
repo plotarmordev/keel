@@ -307,6 +307,7 @@ fn status_deduplicates_shared_host_ram_and_renders_vram_columns() {
         gpu_vram_total_gb: Some(102.64),
         gpu_index: Some(idx),
         host_group: Some("local".into()),
+        cpu: None,
         metal_alloc_gb: None,
         compute_apps: vec![],
         external_manual_busy: false,

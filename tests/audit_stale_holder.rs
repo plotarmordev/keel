@@ -9,6 +9,7 @@ fn shared_run(owner: &str, cmd: &[&str]) -> RunOptions {
         targets: vec!["gpu-1".into()],
         auto_place: false,
         ram_gb: 0.0,
+        cpu: Default::default(),
         gpu_mode: GpuMode::Shared,
         priority: Priority::P1,
         max_secs: 30,

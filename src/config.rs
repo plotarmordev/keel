@@ -492,6 +492,11 @@ pub struct NodeConfig {
     pub min_free_ram_gb: Option<f64>,
     pub memory_cooldown_secs: Option<u64>,
     pub memory_log_dir: Option<PathBuf>,
+    /// Upper limit on the cores Keel counts on this host (default: all it detects).
+    pub cpu_cores: Option<u32>,
+    /// Cores kept free of `--cpu` leases: 15% of the host by default; a core count takes precedence.
+    pub min_free_cpu_pct: Option<f64>,
+    pub min_free_cpu_cores: Option<u32>,
     pub gpu_wired_limit_gb: Option<f64>,
     pub resident_baseline_gb: f64,
     pub pause_window_file: Option<String>,
@@ -499,6 +504,7 @@ pub struct NodeConfig {
 }
 
 pub(crate) const DEFAULT_FREE_RAM_PCT: u8 = 28;
+const DEFAULT_FREE_CPU_PCT: f64 = 15.0;
 
 impl NodeConfig {
     pub(crate) fn memory_floor(&self, total_gb: f64) -> f64 {
@@ -508,6 +514,13 @@ impl NodeConfig {
                     .min_free_ram_pct
                     .unwrap_or(f64::from(DEFAULT_FREE_RAM_PCT))
                 / 100.0
+        })
+    }
+
+    pub(crate) fn cpu_reserve(&self, cores: u32) -> u32 {
+        self.min_free_cpu_cores.unwrap_or_else(|| {
+            let pct = self.min_free_cpu_pct.unwrap_or(DEFAULT_FREE_CPU_PCT);
+            (f64::from(cores) * pct / 100.0).ceil() as u32
         })
     }
 
@@ -784,6 +797,13 @@ impl KeelConfig {
                     n.name
                 ));
             }
+        }
+        if let Some(n) = self.nodes.iter().find(|n| {
+            n.cpu_cores == Some(0)
+                || n.min_free_cpu_pct
+                    .is_some_and(|v| !(0.0..=100.0).contains(&v))
+        }) {
+            return Err(format!("invalid CPU limits on node '{}'", n.name));
         }
         let node_names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         self.thermal.validate(&node_names)?;

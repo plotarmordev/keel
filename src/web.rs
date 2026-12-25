@@ -581,6 +581,7 @@ fn load_web_state(cfg: &KeelConfig) -> WebStateResponse {
                         gpu_vram_total_gb: None,
                         gpu_index: n.gpu_index,
                         host_group: None,
+                        cpu: None,
                         metal_alloc_gb: None,
                         compute_apps: Vec::new(),
                         external_manual_busy: false,

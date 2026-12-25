@@ -2,6 +2,7 @@ use crate::config::{
     is_safe_gpu_selector, is_safe_ssh_host_token, mask_caller_label, KeelConfig, MetricKeyConfig,
     NodeConfig, NodeKind, ServiceConfig,
 };
+use crate::cpu::{self, CpuSnapshot};
 use crate::gateway::GatewayStats;
 use crate::scheduler::GpuMode;
 use crate::thermal::{self, ThermalLevel, ThermalStatus};
@@ -112,6 +113,9 @@ pub struct NodeSnapshot {
     /// Set only when multiple configured nodes share one physical host (avoids double-counting RAM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_group: Option<String>,
+    /// Core budget of the node's host (nodes in one `host_group` report the same cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuSnapshot>,
     pub metal_alloc_gb: Option<f64>,
     pub compute_apps: Vec<ComputeApp>,
     pub external_manual_busy: bool,
@@ -730,7 +734,8 @@ pub fn linux_nvidia_remote_probe_cmd(gpu_selector: Option<&str>) -> String {
         .map(|s| format!(" -i {s}"))
         .unwrap_or_default();
     format!(
-        r#"gpu=$(nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null) && apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null) || {{ gpu=""; apps=""; }}; printf "%s\n@@APPS@@\n%s\n@@CGROUPS@@\n" "$gpu" "$apps"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo"#
+        r#"gpu=$(nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null) && apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null) || {{ gpu=""; apps=""; }}; printf "%s\n@@APPS@@\n%s\n@@CGROUPS@@\n" "$gpu" "$apps"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo; {}"#,
+        cpu::REMOTE_PROBE
     )
 }
 
@@ -1426,6 +1431,7 @@ pub fn probe_mac_hardware_inline(
         gpu_vram_total_gb: None,
         gpu_index: node_cfg.gpu_index,
         host_group: None,
+        cpu: None,
         metal_alloc_gb: metal_alloc.map(|g| (g * 100.0).round() / 100.0),
         compute_apps: apps,
         external_manual_busy: ext_reason.is_some(),
@@ -1563,6 +1569,7 @@ pub fn probe_linux_hardware_inline(
             .map(|m| (mib_to_gb(m) * 100.0).round() / 100.0),
         gpu_index: node_cfg.gpu_index,
         host_group: None,
+        cpu: None,
         metal_alloc_gb: None,
         external_manual_busy: ext_reason.is_some(),
         external_manual_reason: ext_reason,
@@ -1936,6 +1943,7 @@ async fn probe_ssh_entry_group(
         ]);
     }
     ssh_args.extend(["--".into(), jump_host.into(), "bash".into(), "-s".into()]);
+    let probed_at = Utc::now().timestamp();
     let spawn_res = tokio::process::Command::new("/usr/bin/ssh")
         .args(&ssh_args)
         .stdin(std::process::Stdio::piped())
@@ -1994,6 +2002,7 @@ async fn probe_ssh_entry_group(
                     gpu_vram_total_gb: None,
                     gpu_index: n.gpu_index,
                     host_group,
+                    cpu: None,
                     metal_alloc_gb: None,
                     compute_apps: vec![],
                     external_manual_busy: false,
@@ -2036,6 +2045,7 @@ async fn probe_ssh_entry_group(
             .get(&format!("node_{idx}"))
             .map(String::as_str)
             .unwrap_or("");
+        let (body, cpu_s) = body.split_once("@@CPU@@").unwrap_or((body, ""));
         let (gpu_s, apps_s, cg_s, mem_s) = split_peer_probe(body);
         let mem = parse_proc_meminfo(mem_s);
         let gpu = parse_nvidia_gpu_csv_full(gpu_s);
@@ -2083,6 +2093,8 @@ async fn probe_ssh_entry_group(
                 .map(|m| (mib_to_gb(m) * 100.0).round() / 100.0),
             gpu_index: n.gpu_index,
             host_group,
+            cpu: cpu::parse_remote_reading(cpu_s, probed_at)
+                .and_then(|reading| cpu::snapshot(cfg, n, reading)),
             metal_alloc_gb: None,
             external_manual_busy: ext_reason.is_some(),
             external_manual_reason: ext_reason,
@@ -2443,7 +2455,10 @@ pub fn format_status_card(state: &KeelState) -> String {
         "degraded"
     };
     let fmt_ram = |n: &NodeSnapshot| match (n.ram_available_gb, n.ram_total_gb) {
-        (Some(a), Some(t)) => format!("{a:.0}/{t:.0} GB free"),
+        (Some(a), Some(t)) => {
+            let cores = n.cpu.as_ref().map(|c| format!(", {}", c.label()));
+            format!("{a:.0}/{t:.0} GB free{}", cores.unwrap_or_default())
+        }
         _ => "offline".into(),
     };
     let line_primary = state
@@ -2586,8 +2601,13 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         async {
             let mut l_nodes = Vec::with_capacity(local_ncs.len());
             let mut l_svcs = Vec::new();
+            // Measured before the probes below, which are busy themselves.
+            let cores = (!local_ncs.is_empty())
+                .then(|| cpu::LocalMeter::default().read())
+                .flatten();
             for nc in &local_ncs {
                 let (mut ln, ls) = collect_local_node_and_services(cfg, nc, &leases).await;
+                ln.cpu = cores.and_then(|reading| cpu::snapshot(cfg, nc, reading));
                 if shared_local_host {
                     ln.host_group = Some("local".into());
                 }
@@ -2622,7 +2642,7 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         thermal: HashMap::new(),
         nodes,
         services,
-        queue_total: ticket_waiting,
+        queue_total: ticket_waiting + cpu::waiting_without_gpu(cfg),
         worth_it_24h: WorthItSummary::default(),
     };
     if cfg

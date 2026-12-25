@@ -2,6 +2,7 @@ use crate::config::{
     is_safe_ssh_host_token, is_safe_target_token, mask_caller_label, sanitize_notify_token,
     KeelConfig, NodeConfig, NodeKind, Priority,
 };
+use crate::cpu::{self, CpuClaim, CpuRequest};
 use crate::job_key::{self, KeyGuard};
 use crate::jobs::{
     lock_shared_file, plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState,
@@ -31,7 +32,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -260,7 +261,7 @@ fn inode_matches(file: &File, path: &Path) -> bool {
     matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if a.ino() == b.ino() && a.dev() == b.dev())
 }
 
-fn lock_registers(layouts: &[TargetLayout]) -> Result<Vec<File>, String> {
+pub(crate) fn lock_registers(layouts: &[TargetLayout]) -> Result<Vec<File>, String> {
     // Public gang callers need not supply sorted layouts. Never block on
     // a second open of a lock already held by this gang.
     let mut locked = Vec::with_capacity(layouts.len());
@@ -340,13 +341,32 @@ pub struct TicketMeta {
     /// Set when the lease may run on any one of the targets it is queued on (`--node auto`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_place: bool,
+    /// Requested cores; in a host's CPU queue, always a number.
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub cmd: Vec<String>,
+    /// When the CPU queue granted `cpu` (epoch seconds); unset while the lease waits in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_since: Option<i64>,
 }
 
 pub struct HeldTicket {
     pub path: PathBuf,
     pub file: File,
     pub meta: TicketMeta,
+}
+
+impl HeldTicket {
+    /// Replace the ticket's content in place: the flock belongs to this very file. One write that
+    /// never shortens it, so a failure cannot leave a live ticket empty.
+    pub(crate) fn rewrite(&self, meta: &TicketMeta) -> Result<(), String> {
+        let mut body = serde_json::to_vec(meta).map_err(|e| format!("json ticket: {e}"))?;
+        let len = self.file.metadata().map_err(|e| format!("ticket: {e}"))?;
+        body.resize(body.len().max(len.len() as usize), b' ');
+        self.file
+            .write_all_at(&body, 0)
+            .map_err(|e| format!("write ticket: {e}"))
+    }
 }
 
 impl Drop for HeldTicket {
@@ -369,12 +389,14 @@ pub(crate) fn is_valid_ticket_filename(name: &str) -> bool {
         && p[3].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Clone, Copy)]
 pub struct TicketSpec<'a> {
     pub owner: &'a str,
     pub priority: Priority,
     pub ram_gb: f64,
     pub gpu_mode: GpuMode,
     pub interruptible: bool,
+    pub cpu: CpuRequest,
     pub lease_id: &'a str,
     pub cmd: &'a [String],
     pub lock_group: Option<&'a str>,
@@ -392,7 +414,7 @@ pub fn create_gang_tickets(
 /// As `create_gang_tickets`, optionally re-entering the queue at the `(seq, created_at)` position
 /// a restarted durable job held before its waiter died. A position from the future is ignored.
 /// `auto_place` tickets queue one lease on several targets that it needs only one of.
-fn create_gang_tickets_at(
+pub(crate) fn create_gang_tickets_at(
     layouts: &[TargetLayout],
     spec: &TicketSpec<'_>,
     restore: Option<(u64, f64)>,
@@ -445,7 +467,9 @@ fn create_gang_tickets_at(
             created_at,
             lease_id: Some(spec.lease_id.into()),
             auto_place,
+            cpu: spec.cpu,
             cmd: spec.cmd.iter().take(16).cloned().collect(),
+            cpu_since: None,
         };
 
         let mut tf = OpenOptions::new()
@@ -528,13 +552,15 @@ fn probe_and_reap_ticket(path: &Path, reap: bool) -> Option<(TicketMeta, u32)> {
             created_at: 0.0,
             lease_id: None,
             auto_place: false,
+            cpu: CpuRequest::default(),
             cmd: vec![],
+            cpu_since: None,
         }
     });
     Some((meta, file_uid))
 }
 
-fn list_raw_live_tickets(tickets_dir: &Path) -> Result<Vec<(TicketMeta, u32)>, String> {
+pub(crate) fn list_raw_live_tickets(tickets_dir: &Path) -> Result<Vec<(TicketMeta, u32)>, String> {
     let mut live = Vec::new();
     for entry in fs::read_dir(tickets_dir)
         .map_err(|e| format!("read tickets {}: {e}", tickets_dir.display()))?
@@ -1539,6 +1565,7 @@ pub struct RunOptions {
     /// Run on whichever one of `targets` can take the lease first (`--node auto`).
     pub auto_place: bool,
     pub ram_gb: f64,
+    pub cpu: CpuRequest,
     pub gpu_mode: GpuMode,
     pub priority: Priority,
     pub max_secs: u64,
@@ -1569,6 +1596,7 @@ struct PreparedRun {
     remote_unit: Option<String>,
     pause_watchers: Vec<(Option<String>, String)>,
     ram_gb: f64,
+    cpu: CpuRequest,
     gpu_mode: GpuMode,
     priority: Priority,
     max_secs: u64,
@@ -1658,6 +1686,53 @@ impl PreparedRun {
         std::thread::sleep(delay);
     }
 
+    fn ticket_spec<'a>(&'a self, cfg: &'a KeelConfig) -> TicketSpec<'a> {
+        TicketSpec {
+            owner: &self.safe_owner,
+            priority: self.priority,
+            ram_gb: self.ram_gb,
+            gpu_mode: self.gpu_mode,
+            interruptible: self.interruptible,
+            cpu: self.cpu,
+            lease_id: &self.lease_id,
+            cmd: &self.cmd,
+            lock_group: cfg.lock_group.as_deref(),
+            private_patterns: &cfg.private_caller_patterns,
+        }
+    }
+
+    /// Remember where a durable job lines up, for the waiter that may have to replace this one.
+    fn save_position(&self, (seq, at): (u64, f64)) {
+        let Some(job) = self.durable.as_ref().filter(|job| job.restore.is_none()) else {
+            return;
+        };
+        if let Err(e) = job.store.update(&job.id, |rec| {
+            rec.ticket_seq = Some(seq);
+            rec.ticket_created_at = Some(at);
+            Ok(())
+        }) {
+            eprintln!("[keel] {}: warning: queue position not saved ({e})", job.id);
+        }
+    }
+
+    /// `(seq, created_at)` for this lease in every CPU queue: that of its GPU ticket if it has one.
+    fn cpu_position(&self, tickets: &[HeldTicket]) -> (u64, f64) {
+        if let Some(t) = tickets.first() {
+            return (t.meta.seq, t.meta.created_at);
+        }
+        if let Some(position) = self.durable.as_ref().and_then(|job| job.restore) {
+            return position;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let position = (now.as_nanos() as u64, now.as_secs_f64());
+        if !self.cpu.is_none() {
+            self.save_position(position);
+        }
+        position
+    }
+
     /// Record the final outcome of a durable job (no-op for a plain `keel run`).
     fn close_job(&self, state: JobState, exit_code: Option<i32>, detail: &str) {
         if let Some(job) = &self.durable {
@@ -1671,6 +1746,7 @@ impl PreparedRun {
 struct AcquiredLease {
     active_files: Vec<File>,
     _ram_guards: Vec<RamReservationGuard>,
+    cpu: CpuClaim,
     effective_max_secs: u64,
     pause_until_cap: Option<i64>,
 }
@@ -1679,6 +1755,18 @@ enum AcquireOutcome {
     Ready(AcquiredLease),
     Wait { reason: String, backoff: Duration },
     Fatal(String),
+}
+
+impl From<cpu::Denied> for AcquireOutcome {
+    fn from(denied: cpu::Denied) -> Self {
+        match denied {
+            cpu::Denied::Wait(reason) => AcquireOutcome::Wait {
+                reason,
+                backoff: Duration::from_secs(1),
+            },
+            cpu::Denied::Never(reason) => AcquireOutcome::Fatal(reason),
+        }
+    }
 }
 
 enum AcquireExit {
@@ -1732,6 +1820,7 @@ fn prepare_run(cfg: &KeelConfig, opts: &RunOptions) -> Result<PreparedRun, Strin
         remote_unit,
         pause_watchers: Vec::new(),
         ram_gb: opts.ram_gb,
+        cpu: opts.cpu,
         gpu_mode: opts.gpu_mode,
         priority: opts.priority,
         max_secs: opts.max_secs,
@@ -2259,9 +2348,61 @@ fn try_acquire_once(
     AcquireOutcome::Ready(AcquiredLease {
         active_files,
         _ram_guards: ram_guards,
+        cpu: CpuClaim::default(),
         effective_max_secs,
         pause_until_cap,
     })
+}
+
+/// A remote job that outlived its lease on one GPU still uses the cores of the whole host.
+fn sibling_fence(cfg: &KeelConfig, prep: &PreparedRun) -> Option<AcquireOutcome> {
+    if prep.cpu.is_none() {
+        return None;
+    }
+    prep.targets
+        .iter()
+        .filter_map(|t| cfg.node_by_lock_target(t))
+        .flat_map(|n| memory::host_nodes(cfg, n))
+        .filter(|n| !prep.targets.contains(&n.lock_target))
+        .find_map(|n| {
+            let rec = unverified_remote_scope_for_target(cfg, &n.lock_target).ok()??;
+            Some(AcquireOutcome::Wait {
+                reason: format!(
+                    "cores on {} may still be used by remote scope {} (lease {})",
+                    rec.host, rec.unit, rec.lease_id
+                ),
+                backoff: Duration::from_secs(1),
+            })
+        })
+}
+
+/// Pass every gate, cores last: a lease that anything else holds back never reserves cores, and
+/// one that waits for cores holds neither GPU locks nor RAM.
+fn try_acquire(
+    cfg: &KeelConfig,
+    prep: &PreparedRun,
+    layouts: &[TargetLayout],
+    tickets: &[HeldTicket],
+    claim: &mut CpuClaim,
+) -> AcquireOutcome {
+    let check_load = !prep.no_preflight;
+    if let Err(denied) = claim.peek(cfg, &prep.targets, prep.cpu, check_load) {
+        return denied.into();
+    }
+    let outcome =
+        sibling_fence(cfg, prep).unwrap_or_else(|| try_acquire_once(cfg, prep, layouts, tickets));
+    let AcquireOutcome::Ready(mut acquired) = outcome else {
+        claim.blocked_elsewhere();
+        return outcome;
+    };
+    let spec = prep.ticket_spec(cfg);
+    match claim.commit(cfg, &prep.targets, &spec, prep.auto_place, check_load) {
+        Ok(()) => {
+            acquired.cpu = std::mem::take(claim);
+            AcquireOutcome::Ready(acquired)
+        }
+        Err(denied) => denied.into(),
+    }
 }
 
 fn acquire_loop(
@@ -2270,13 +2411,14 @@ fn acquire_loop(
     layouts: &[TargetLayout],
     tickets: &[HeldTicket],
 ) -> Result<AcquiredLease, AcquireExit> {
+    let mut claim = CpuClaim::at(prep.cpu_position(tickets));
     let mut last_reason = String::new();
     let mut consecutive_same_wait = 0u32;
     loop {
         if let Some(code) = prep.queue_exit() {
             return Err(AcquireExit::ExitCode(code));
         }
-        match try_acquire_once(cfg, prep, layouts, tickets) {
+        match try_acquire(cfg, prep, layouts, tickets, &mut claim) {
             AcquireOutcome::Ready(acquired) => return Ok(acquired),
             AcquireOutcome::Fatal(err) => return Err(AcquireExit::Error(err)),
             AcquireOutcome::Wait { reason, backoff } => {
@@ -2309,6 +2451,8 @@ fn acquire_auto(
     tickets: &mut Vec<HeldTicket>,
 ) -> Result<AcquiredLease, AcquireExit> {
     let mut candidates = std::mem::take(&mut prep.targets);
+    let position = prep.cpu_position(tickets);
+    let mut claims: Vec<CpuClaim> = candidates.iter().map(|_| CpuClaim::at(position)).collect();
     let mut next_try = vec![Instant::now(); candidates.len()];
     let mut reasons = vec![String::new(); candidates.len()];
     let mut last_summary = String::new();
@@ -2329,7 +2473,11 @@ fn acquire_auto(
             .collect();
         let mut failed = Vec::new();
         let mut won = None;
-        for i in rank_candidates(cfg, &candidates, &free_gb) {
+        let fits: Vec<bool> = candidates
+            .iter()
+            .map(|t| cpu::fits_now(cfg, t, prep.cpu, state.as_ref()))
+            .collect();
+        for i in rank_candidates(cfg, &candidates, &fits, &free_gb) {
             if let Some(code) = prep.queue_exit() {
                 break 'acquire Err(AcquireExit::ExitCode(code));
             }
@@ -2340,9 +2488,9 @@ fn acquire_auto(
             let outcome = if let Err(e) = prep.bind_targets(cfg, vec![target.clone()]) {
                 AcquireOutcome::Fatal(e)
             } else if layouts.is_empty() {
-                try_acquire_once(cfg, prep, &[], &[])
+                try_acquire(cfg, prep, &[], &[], &mut claims[i])
             } else {
-                try_acquire_once(cfg, prep, &layouts[i..=i], &tickets[i..=i])
+                try_acquire(cfg, prep, &layouts[i..=i], &tickets[i..=i], &mut claims[i])
             };
             match outcome {
                 AcquireOutcome::Ready(acquired) => {
@@ -2379,6 +2527,7 @@ fn acquire_auto(
                 layouts.remove(i);
                 tickets.remove(i);
             }
+            claims.remove(i);
             next_try.remove(i);
             last_failure = reasons.remove(i);
             eprintln!(
@@ -2415,8 +2564,14 @@ fn acquire_auto(
     result
 }
 
-/// Auto-placement order: fewest live leases, then most free RAM per telemetry, then name.
-fn rank_candidates(cfg: &KeelConfig, candidates: &[String], free_gb: &[Option<f64>]) -> Vec<usize> {
+/// Auto-placement order: hosts with the requested cores free, then fewest live leases, then most
+/// free RAM per telemetry, then name.
+fn rank_candidates(
+    cfg: &KeelConfig,
+    candidates: &[String],
+    fits: &[bool],
+    free_gb: &[Option<f64>],
+) -> Vec<usize> {
     let lock_root = cfg.effective_lock_dir();
     let leases: Vec<usize> = candidates
         .iter()
@@ -2424,10 +2579,13 @@ fn rank_candidates(cfg: &KeelConfig, candidates: &[String], free_gb: &[Option<f6
         .collect();
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|&a, &b| {
-        leases[a].cmp(&leases[b]).then_with(|| {
-            let free = |i: usize| free_gb[i].unwrap_or(f64::NEG_INFINITY);
-            free(b).total_cmp(&free(a))
-        })
+        fits[b]
+            .cmp(&fits[a])
+            .then_with(|| leases[a].cmp(&leases[b]))
+            .then_with(|| {
+                let free = |i: usize| free_gb[i].unwrap_or(f64::NEG_INFINITY);
+                free(b).total_cmp(&free(a))
+            })
     });
     order
 }
@@ -2437,6 +2595,25 @@ fn lease_deadline(start: i64, max_secs: u64) -> i64 {
         0 => i64::MAX,
         secs => start.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)),
     }
+}
+
+/// The command line that runs a job inside its own systemd scope on an SSH host.
+fn remote_scope_cmd(unit: &str, setenv: &str, nice: bool, cmd: &[String]) -> String {
+    let escaped = cmd
+        .iter()
+        .map(|a| shell_escape(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Not `systemd-run --nice`, which refuses to start the job when it may not change priority.
+    let nice = if nice {
+        format!("nice -n {} ", cpu::BATCH_NICE)
+    } else {
+        String::new()
+    };
+    format!(
+        "systemd-run --user --scope --unit {}{setenv} --collect -- {nice}{escaped}",
+        unit.trim_end_matches(".scope")
+    )
 }
 
 fn spawn_leased_child(
@@ -2483,6 +2660,7 @@ fn spawn_leased_child(
         .map(AsRawFd::as_raw_fd)
         .collect();
     inherit_fds.extend(tickets.iter().map(|t| t.file.as_raw_fd()));
+    inherit_fds.extend(acquired.cpu.fds());
     inherit_fds.extend(prep.job_key.iter().map(KeyGuard::fd));
 
     let cuda_visible_devices: Option<String> = if prep.gpu_mode != GpuMode::None {
@@ -2522,27 +2700,23 @@ fn spawn_leased_child(
             .collect(),
         None => Vec::new(),
     };
+    let is_remote = prep.remote_host.is_some();
+    let cpu_env = acquired.cpu.cores().map_or_else(Vec::new, |cores| {
+        // The caller's own settings say nothing about a remote host.
+        cpu::thread_env(cores, |key| std::env::var(key).ok().filter(|_| !is_remote))
+    });
+    let nice = cpu::runs_nice(prep.cpu, prep.gpu_mode, prep.priority);
 
     let (program, program_args) =
         if let (Some(host), Some(unit)) = (&prep.remote_host, &prep.remote_unit) {
-            let escaped = prep
-                .cmd
-                .iter()
-                .map(|a| shell_escape(a))
-                .collect::<Vec<_>>()
-                .join(" ");
             let mut setenv_flag = cuda_visible_devices
                 .as_deref()
                 .map(|devs| format!(" --setenv=CUDA_VISIBLE_DEVICES={devs}"))
                 .unwrap_or_default();
-            for (key, val) in &selected_env {
+            for (key, val) in selected_env.iter().chain(&cpu_env) {
                 setenv_flag.push_str(&format!(" --setenv={key}={}", shell_escape(val)));
             }
-            let remote_cmd = format!(
-                "systemd-run --user --scope --unit {}{setenv_flag} --collect -- {}",
-                unit.trim_end_matches(".scope"),
-                escaped
-            );
+            let remote_cmd = remote_scope_cmd(unit, &setenv_flag, nice, &prep.cmd);
             let mut args: Vec<String> = SSH_BASE_OPTS.iter().map(|s| (*s).into()).collect();
             args.extend(
                 [
@@ -2574,6 +2748,10 @@ fn spawn_leased_child(
         }
     }
     command.envs(selected_env.iter().map(|(k, v)| (k, v)));
+    if !is_remote && !cpu_env.is_empty() {
+        command.envs(cpu_env);
+        command.env(cpu::LEASE_ENV, &prep.lease_id);
+    }
     if prep.auto_place && selected_env.len() == 1 {
         // A selected node without an SSH host must not inherit an outer run's value.
         command.env_remove("KEEL_SELECTED_SSH_HOST");
@@ -2582,6 +2760,10 @@ fn spawn_leased_child(
         command.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if nice && libc::getpriority(libc::PRIO_PROCESS, 0) < cpu::BATCH_NICE {
+                // Best effort: a job that keeps its normal priority is still a good job.
+                libc::setpriority(libc::PRIO_PROCESS, 0, cpu::BATCH_NICE);
             }
             for &fd in &inherit_fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -2607,6 +2789,7 @@ fn spawn_leased_child(
         &prep.lease_id,
         child_pid,
     );
+    acquired.cpu.record_child(child_pid);
     if prep.gpu_mode == GpuMode::Exclusive {
         for (layout, ticket) in layouts.iter().zip(tickets.iter()) {
             if let Err(e) =
@@ -2822,6 +3005,8 @@ struct WaiterRecord {
     notify_target: Option<String>,
     gpu_mode: GpuMode,
     ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    cpu: CpuRequest,
     pid: u32,
     birth: String,
 }
@@ -2855,6 +3040,7 @@ fn write_waiter_record(cfg: &KeelConfig, prep: &PreparedRun) -> Result<WaiterRec
         notify_target: prep.notify_target.clone(),
         gpu_mode: prep.gpu_mode,
         ram_gb: prep.ram_gb,
+        cpu: prep.cpu,
         pid,
         birth: proc_birth(pid),
     };
@@ -3101,31 +3287,10 @@ fn enter_queue(
         return Err("no candidate has a usable lock directory".into());
     }
     let restore = prep.durable.as_ref().and_then(|job| job.restore);
-    let tickets = create_gang_tickets_at(
-        &layouts,
-        &TicketSpec {
-            owner: &prep.safe_owner,
-            priority: prep.priority,
-            ram_gb: prep.ram_gb,
-            gpu_mode: prep.gpu_mode,
-            interruptible: prep.interruptible,
-            lease_id: &prep.lease_id,
-            cmd: &prep.cmd,
-            lock_group,
-            private_patterns: &cfg.private_caller_patterns,
-        },
-        restore,
-        prep.auto_place,
-    )?;
-    if let (Some(job), None, Some(first)) = (&prep.durable, restore, tickets.first()) {
-        let (seq, at) = (first.meta.seq, first.meta.created_at);
-        if let Err(e) = job.store.update(&job.id, |rec| {
-            rec.ticket_seq = Some(seq);
-            rec.ticket_created_at = Some(at);
-            Ok(())
-        }) {
-            eprintln!("[keel] {}: warning: queue position not saved ({e})", job.id);
-        }
+    let tickets =
+        create_gang_tickets_at(&layouts, &prep.ticket_spec(cfg), restore, prep.auto_place)?;
+    if let Some(first) = tickets.first() {
+        prep.save_position((first.meta.seq, first.meta.created_at));
     }
     Ok((layouts, tickets))
 }
@@ -3441,6 +3606,7 @@ pub struct EnqueueOptions {
     /// Run on whichever one of `targets` can take the lease first (`--node auto`).
     pub auto_place: bool,
     pub ram_gb: f64,
+    pub cpu: CpuRequest,
     pub gpu_mode: GpuMode,
     pub priority: Priority,
     pub max_secs: u64,
@@ -3490,6 +3656,7 @@ fn enqueue_lease_internal(
         targets: opts.targets.clone(),
         auto_place: opts.auto_place,
         ram_gb: opts.ram_gb,
+        cpu: opts.cpu,
         gpu_mode: opts.gpu_mode,
         priority: opts.priority,
         max_secs: opts.max_secs,
@@ -3527,6 +3694,7 @@ fn enqueue_lease_internal(
             notify_target: prep.notify_target.clone(),
             gpu_mode: prep.gpu_mode,
             ram_gb: prep.ram_gb,
+            cpu: prep.cpu,
             priority: prep.priority,
             max_secs: prep.max_secs,
             timeout_secs: prep.timeout_secs,
@@ -3642,6 +3810,11 @@ fn spawn_detached_waiter(
         "--lease-id",
         &rec.lease_id,
     ]);
+    if !rec.cpu.is_none() {
+        cmd.args(["--cpu", &rec.cpu.to_string()]);
+    }
+    // The waiter outlives a CPU lease it was queued from, so it is not part of that lease.
+    cmd.env_remove(cpu::LEASE_ENV);
     if let Some(nt) = &rec.notify_target {
         cmd.args(["--notify", nt]);
     }
@@ -3791,6 +3964,8 @@ pub struct QueueViewEntry {
     pub targets: Vec<String>,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub owner: String,
     pub source: String,
     /// When the lease entered the queue (epoch seconds), if known.
@@ -3855,6 +4030,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                     targets: vec![target.clone()],
                     gpu_mode: t.gpu_mode,
                     ram_gb: t.ram_gb,
+                    cpu: t.cpu,
                     owner: t.owner,
                     source: "flock".into(),
                     queued_at: (t.created_at > 0.0).then_some(t.created_at as i64),
@@ -3878,6 +4054,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                     targets: vec![target.clone()],
                     gpu_mode: lease.gpu_mode,
                     ram_gb: lease.ram_gb,
+                    cpu: CpuRequest::default(),
                     owner: lease.owner,
                     source: "reservation".into(),
                     queued_at: None,
@@ -3885,6 +4062,33 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                 });
             }
         }
+    }
+    for t in cpu::all_tickets(cfg) {
+        let id = t.lease_id.unwrap_or(t.ticket);
+        if let Some(row) = out.iter_mut().find(|row| row.id == id) {
+            row.cpu = t.cpu;
+            if row.source == "cpu" && !row.targets.contains(&t.target) {
+                row.targets.push(t.target);
+            }
+            continue;
+        }
+        out.push(QueueViewEntry {
+            id,
+            state: if t.cpu_since.is_some() {
+                LeaseState::Active
+            } else {
+                LeaseState::Queued
+            },
+            priority: t.priority.unwrap_or(Priority::P1).as_str().into(),
+            targets: vec![t.target],
+            gpu_mode: t.gpu_mode,
+            ram_gb: t.ram_gb,
+            cpu: t.cpu,
+            owner: t.owner,
+            source: "cpu".into(),
+            queued_at: Some(t.created_at as i64),
+            auto_place: t.auto_place,
+        });
     }
     // Durable jobs with no live ticket: a lost waiter awaiting restart, or a GPU-less job.
     let now = Utc::now().timestamp();
@@ -3914,6 +4118,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
             targets: rec.targets,
             gpu_mode: rec.gpu_mode,
             ram_gb: rec.ram_gb,
+            cpu: rec.cpu,
             owner: rec.owner,
             source: "durable".into(),
             queued_at: Some(rec.submitted_at),
@@ -3928,7 +4133,10 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
             }
             continue;
         }
-        if rec.gpu_mode == GpuMode::None && rec.ram_gb > 0.0 && !waiter_is_dead(&rec) {
+        if rec.gpu_mode == GpuMode::None
+            && (rec.ram_gb > 0.0 || !rec.cpu.is_none())
+            && !waiter_is_dead(&rec)
+        {
             out.push(QueueViewEntry {
                 id: rec.lease_id,
                 state: LeaseState::Queued,
@@ -3936,6 +4144,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                 targets: rec.targets,
                 gpu_mode: rec.gpu_mode,
                 ram_gb: rec.ram_gb,
+                cpu: rec.cpu,
                 owner: rec.owner,
                 source: "waiter".into(),
                 queued_at: rec.created_at,
@@ -4016,8 +4225,10 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
     }
 
     let my_uid = unsafe { libc::getuid() };
-    for target in &discover_lock_targets(lock_root, &cfg.known_lock_targets()) {
-        let tdir = lock_root.join(target).join("tickets");
+    let targets = discover_lock_targets(lock_root, &cfg.known_lock_targets());
+    let queues = ["tickets", "state/cpu/tickets"];
+    for (target, queue) in targets.iter().flat_map(|t| queues.map(|q| (t, q))) {
+        let tdir = lock_root.join(target).join(queue);
         if !tdir.exists() {
             continue;
         }
@@ -4072,13 +4283,14 @@ pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
     let lock_root = cfg.effective_lock_dir();
     if let Some(e) = list_queue(cfg)?.into_iter().find(|x| x.id == lease_id) {
         let mut lines = vec![format!(
-            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB prio={} source={}",
+            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB{} prio={} source={}",
             e.id,
             e.state,
             e.owner,
             e.targets_label(),
             e.gpu_mode,
             e.ram_gb,
+            cpu_label(e.cpu),
             e.priority,
             e.source
         )];
@@ -4089,6 +4301,9 @@ pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
                 {
                     lines.push(format!("  - Blocked: {t} GPU lock is held"));
                 }
+            }
+            for reason in cpu::explain(cfg, &e.id) {
+                lines.push(format!("  - CPU: {reason}"));
             }
             if e.auto_place {
                 // Any one candidate is enough: report each on its own.
@@ -4120,6 +4335,15 @@ pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
     Err(format!("lease '{lease_id}' not found"))
 }
 
+/// ` cpu=8` in a lease description; nothing for a lease that reserves no cores.
+fn cpu_label(cpu: CpuRequest) -> String {
+    if cpu.is_none() {
+        String::new()
+    } else {
+        format!(" cpu={cpu}")
+    }
+}
+
 /// Describe a durable job from its record (works after the job has left the queue).
 fn describe_job(rec: &JobRecord) -> String {
     let ts = |epoch: i64| {
@@ -4130,13 +4354,14 @@ fn describe_job(rec: &JobRecord) -> String {
     };
     let mut lines = vec![
         format!(
-            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB prio={} source=durable",
+            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB{} prio={} source=durable",
             rec.lease_id,
             rec.state.as_str(),
             rec.owner,
             rec.targets.join(","),
             rec.gpu_mode,
             rec.ram_gb,
+            cpu_label(rec.cpu),
             rec.priority
         ),
         format!(
@@ -4361,26 +4586,36 @@ pub fn format_queue_table(records: &[QueueViewEntry]) -> String {
     if records.is_empty() {
         return "Keel queue is empty (no active or waiting leases).\n".into();
     }
+    let show_cpu = records.iter().any(|r| !r.cpu.is_none());
+    let cpu = |v: String| {
+        if show_cpu {
+            format!("{v:<5} ")
+        } else {
+            String::new()
+        }
+    };
     let mut out = format!(
-        "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7} {}\n{}\n",
+        "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7} {}{}\n{}\n",
         "LEASE ID",
         "STATE",
         "PRIO",
         "TARGETS",
         "GPU",
         "RAM GB",
+        cpu("CPU".into()),
         "OWNER",
-        "-".repeat(87)
+        "-".repeat(if show_cpu { 93 } else { 87 })
     );
     for r in records {
         out.push_str(&format!(
-            "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7.1} {}\n",
+            "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7.1} {}{}\n",
             r.id,
             r.state,
             r.priority,
             r.targets_label(),
             r.gpu_mode,
             r.ram_gb,
+            cpu(r.cpu.to_string()),
             r.owner
         ));
     }
@@ -4525,6 +4760,7 @@ mod tests {
                 targets: vec!["local".into()],
                 auto_place: false,
                 ram_gb: 0.0,
+                cpu: Default::default(),
                 gpu_mode: GpuMode::None,
                 priority: Priority::P1,
                 max_secs: 1,
@@ -4565,6 +4801,7 @@ mod tests {
             owner: "aged",
             priority: Priority::P2,
             ram_gb: 0.0,
+            cpu: Default::default(),
             gpu_mode: GpuMode::Exclusive,
             interruptible: true,
             lease_id: "keel-0000000000000001",
@@ -4585,6 +4822,7 @@ mod tests {
                 targets: vec!["local".into()],
                 auto_place: false,
                 ram_gb: 0.0,
+                cpu: Default::default(),
                 gpu_mode: later.gpu_mode,
                 priority: later.priority,
                 max_secs: 1,
@@ -4630,6 +4868,7 @@ pause_window_ssh_host = "host-a"
                 targets: vec!["node-a".into(), "node-b".into()],
                 auto_place: true,
                 ram_gb: 0.0,
+                cpu: Default::default(),
                 gpu_mode: GpuMode::Exclusive,
                 priority: Priority::P1,
                 max_secs: 60,

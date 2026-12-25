@@ -449,16 +449,33 @@ fn linux_sample(at: i64, mem: &str, vm: &str, psi: &str, page_size: u64) -> Opti
 }
 
 #[cfg(target_os = "macos")]
-fn mac_sample(at: i64) -> Option<Sample> {
-    unsafe extern "C" {
-        fn mach_host_self() -> libc::mach_port_t;
-        static mach_task_self_: libc::mach_port_t;
-        fn mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::kern_return_t;
-    }
+unsafe extern "C" {
+    fn mach_host_self() -> libc::mach_port_t;
+    static mach_task_self_: libc::mach_port_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
 
+/// Lend `f` this host's Mach port; every `mach_host_self` call adds a reference to give back.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_mach_host<T>(f: impl FnOnce(libc::mach_port_t) -> T) -> T {
+    let host = unsafe { mach_host_self() };
+    let out = f(host);
+    unsafe { mach_port_deallocate(mach_task_self_, host) };
+    out
+}
+
+/// Free an array the kernel allocated in this task.
+#[cfg(target_os = "macos")]
+pub(crate) fn free_mach_array(data: *mut libc::integer_t, len: libc::mach_msg_type_number_t) {
+    let bytes = len as usize * std::mem::size_of::<libc::integer_t>();
+    unsafe { libc::vm_deallocate(mach_task_self_, data as libc::vm_address_t, bytes) };
+}
+
+#[cfg(target_os = "macos")]
+fn mac_sample(at: i64) -> Option<Sample> {
     fn sysctl<T: Copy + Default>(name: &std::ffi::CStr) -> Option<T> {
         let mut value = T::default();
         let mut size = std::mem::size_of::<T>();
@@ -486,16 +503,14 @@ fn mac_sample(at: i64) -> Option<Sample> {
     }
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    let host = unsafe { mach_host_self() };
-    let result = unsafe {
+    let result = with_mach_host(|host| unsafe {
         libc::host_statistics64(
             host,
             libc::HOST_VM_INFO64,
             (&mut vm as *mut libc::vm_statistics64).cast(),
             &mut count,
         )
-    };
-    unsafe { mach_port_deallocate(mach_task_self_, host) };
+    });
     if result != 0 {
         return None;
     }
