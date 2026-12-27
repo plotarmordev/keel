@@ -2245,7 +2245,12 @@ fn try_acquire_once(
         Ok(pair) => pair,
         Err(e) => return AcquireOutcome::Fatal(e),
     };
-    let mut effective_max_secs = match decide_single_request(&snapshot, &prep.lease_id, now) {
+    let actions = crate::scheduler::decide_with_hosts(&snapshot, now, &|a, b| {
+        cfg.node_by_lock_target(&a.target)
+            .zip(cfg.node_by_lock_target(&b.target))
+            .is_some_and(|(a, b)| memory::same_host(a, b))
+    });
+    let mut effective_max_secs = match crate::scheduler::decision_for(actions, &prep.lease_id) {
         SingleDecision::Grant {
             effective_max_secs,
             yield_signals,

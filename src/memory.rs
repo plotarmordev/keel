@@ -311,18 +311,22 @@ pub(crate) fn check_admission(
             }
         }
     }
-    // Deduplicate by lease before projecting a gang yield across sibling GPUs.
-    let freed: f64 = match admission {
-        Admission::Reserve(_) => 0.0,
-        Admission::AfterYield(ids) => ids
-            .iter()
-            .filter_map(|id| reservations.remove(*id))
-            .map(|entry| entry.ram_gb)
-            .sum(),
+    let (mut declared, mut freed) = (0.0, 0.0);
+    // A yield cancels the full reservation, but only measured usage can return
+    // to available memory. Charge each lease once, even across sibling GPUs.
+    let mut pending_for = |e: &crate::telemetry::ActiveLeaseEntry, used: f64| {
+        let used = used.clamp(0.0, e.ram_gb);
+        if matches!(admission, Admission::AfterYield(ids) if ids.contains(&e.lease_id.as_str())) {
+            freed += used;
+            0.0
+        } else {
+            declared += e.ram_gb;
+            e.ram_gb - used
+        }
     };
-    let declared: f64 = reservations.values().map(|e| e.ram_gb).sum();
     let (total, available, pending) = if let Some((total, available)) = injected {
-        (total, available, declared)
+        let pending: f64 = reservations.values().map(|e| pending_for(e, 0.0)).sum();
+        (total, available, pending)
     } else {
         let (guard, mut sample) = current_guard(cfg, first)?;
         let pending;
@@ -341,7 +345,7 @@ pub(crate) fn check_admission(
                     } else {
                         0.0
                     };
-                    (e.ram_gb - used).max(0.0)
+                    pending_for(e, used)
                 })
                 .sum();
         } else {
@@ -373,7 +377,7 @@ pub(crate) fn check_admission(
                                     .map(credited_gb)
                                     .sum()
                             });
-                        (e.ram_gb - used).max(0.0)
+                        pending_for(e, used)
                     })
                     .sum()
             };

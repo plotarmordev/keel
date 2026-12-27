@@ -496,6 +496,15 @@ struct TargetAccounting {
 /// (2) never overcommits host RAM, OS margin, live free RAM, or GPU wired cap, and
 /// (3) never silently drops a valid queued job.
 pub fn decide(snapshot: &ClusterSnapshot, now: u64) -> Vec<Action> {
+    // Without a host map only local targets are known to share RAM.
+    decide_with_hosts(snapshot, now, &|a, b| !a.is_remote && !b.is_remote)
+}
+
+pub(crate) fn decide_with_hosts(
+    snapshot: &ClusterSnapshot,
+    now: u64,
+    same_host: &dyn Fn(&NodeState, &NodeState) -> bool,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     let nodes: HashMap<&str, &NodeState> = snapshot
         .nodes
@@ -537,6 +546,7 @@ pub fn decide(snapshot: &ClusterSnapshot, now: u64) -> Vec<Action> {
     for (eff_prio, req) in ranked {
         evaluate_queued_request(
             snapshot,
+            same_host,
             &nodes,
             &fenced,
             &mut acct,
@@ -718,6 +728,7 @@ fn init_target_accounting(snapshot: &ClusterSnapshot) -> HashMap<&str, TargetAcc
 #[allow(clippy::too_many_arguments)]
 fn evaluate_queued_request(
     snapshot: &ClusterSnapshot,
+    same_host: &dyn Fn(&NodeState, &NodeState) -> bool,
     nodes: &HashMap<&str, &NodeState>,
     fenced: &HashMap<String, String>,
     acct: &mut HashMap<&str, TargetAccounting>,
@@ -809,21 +820,30 @@ fn evaluate_queued_request(
             let (Some(tot), Some(avail)) = (node.ram_total_gb, node.ram_available_gb) else {
                 return Err(DeferReason::TelemetryUnavailable { target: t.clone() });
             };
-            let freed: f64 = if after_yield {
-                snapshot
-                    .active_leases
-                    .iter()
-                    .filter(|a| can_yield(a, t))
-                    .map(|a| a.ram_gb)
-                    .sum()
-            } else {
-                0.0
-            };
+            // Declarations in acct are per target; available memory is per host.
+            // This is an upper bound. Admission checks measured usage before signalling.
+            let (mut released, mut reclaimable) = (0.0, 0.0);
+            if after_yield {
+                let mut seen = HashSet::new();
+                for a in &snapshot.active_leases {
+                    if can_yield(a, t) {
+                        released += a.ram_gb;
+                    } else if !targets
+                        .iter()
+                        .any(|other| can_yield(a, other) && same_host(node, nodes[other.as_str()]))
+                    {
+                        continue;
+                    }
+                    if targets.len() == 1 || seen.insert(&a.lease_id) {
+                        reclaimable += a.ram_gb;
+                    }
+                }
+            }
             let check = RamBudgetCheck {
                 total_gb: tot,
                 resident_models_gb: node.resident_baseline_gb,
-                active_declared_gb: (acct[t.as_str()].declared_ram_gb - freed).max(0.0),
-                live_available_gb: avail + freed,
+                active_declared_gb: (acct[t.as_str()].declared_ram_gb - released).max(0.0),
+                live_available_gb: avail + reclaimable,
                 safety_margin_gb: node.ram_safety_margin_gb,
                 gpu_wired_limit_gb: node.gpu_wired_limit_gb,
                 requested_gb: req.ram_gb,
@@ -1027,7 +1047,10 @@ pub fn decide_single_request(
     lease_id: &str,
     now: u64,
 ) -> SingleDecision {
-    let actions = decide(snapshot, now);
+    decision_for(decide(snapshot, now), lease_id)
+}
+
+pub(crate) fn decision_for(actions: Vec<Action>, lease_id: &str) -> SingleDecision {
     let yield_signals: Vec<(String, Option<String>)> = actions
         .iter()
         .filter_map(|act| match act {
