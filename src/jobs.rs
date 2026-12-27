@@ -13,7 +13,7 @@ use crate::config::{KeelConfig, Priority};
 use crate::cpu::CpuRequest;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
-use crate::telemetry::{atomic_write, proc_identity, resolve_lock_gid, safe_group_perms};
+use crate::telemetry::{atomic_write, proc_identity_for, resolve_lock_gid, safe_group_perms};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -207,22 +207,26 @@ pub fn waiter_liveness(rec: &JobRecord, now: i64) -> Liveness {
             Liveness::Dead
         };
     }
-    if unsafe { libc::kill(rec.waiter_pid as i32, 0) } != 0 {
-        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            Liveness::Dead
-        } else {
-            Liveness::Alive
-        };
+    if waiter_is_dead(rec.waiter_pid, &rec.waiter_birth) {
+        Liveness::Dead
+    } else {
+        Liveness::Alive
     }
-    match proc_identity(rec.waiter_pid) {
-        Some((_, comm, birth))
-            if comm.contains("<defunct>")
-                || (!rec.waiter_birth.is_empty() && birth != rec.waiter_birth) =>
-        {
-            Liveness::Dead
-        }
-        _ => Liveness::Alive,
+}
+
+/// EPERM only proves the PID exists. A different account may have inherited it after reboot.
+pub(crate) fn waiter_is_dead(pid: u32, expected: &str) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return true;
     }
+    if unsafe { libc::kill(pid as i32, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return true;
+    }
+    proc_identity_for(pid, expected).is_some_and(|(_, comm, birth)| {
+        comm.contains("<defunct>") || (!expected.is_empty() && birth != expected)
+    })
 }
 
 /// Subprocess-free liveness hint for read-only views (`keel queue`, `keel web`).

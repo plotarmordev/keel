@@ -5,6 +5,46 @@ fn normal(at: i64, total: f64, available: f64) -> Sample {
     Sample::new(at, total, available, Pressure::Normal, Some(40_000_000_000))
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn footprint_credit_includes_allocations_outside_rss() {
+    let p = Process {
+        pid: std::process::id(),
+        ppid: 1,
+        comm: "worker".into(),
+        start_time: String::new(),
+        rss_gb: 0.0,
+    };
+    assert!(credited_gb(&p) > p.rss_gb);
+}
+
+#[tokio::test]
+async fn standby_collector_publishes_after_the_owner_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = KeelConfig {
+        state_dir: tmp.path().to_owned(),
+        lock_dir: tmp.path().join("locks"),
+        ..Default::default()
+    };
+    let node = &cfg.nodes[0];
+    let path = host_sample_path(&cfg, node);
+    let owner = locked_file(&path.with_extension("lock"), true, 0o644).unwrap();
+    let standby = monitor(&cfg, node);
+    tokio::pin!(standby);
+    tokio::select! {
+        biased;
+        result = &mut standby => panic!("standby exited: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(!path.exists());
+    drop(owner);
+    tokio::select! {
+        result = standby => panic!("standby exited: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(SAMPLE_SECS as u64 + 2)) => {}
+    }
+    assert!(load(&path).is_some_and(|guard| !guard.samples.is_empty()));
+}
+
 #[test]
 fn proportional_floors_and_shared_host_reservations() {
     let tmp = tempfile::tempdir().unwrap();

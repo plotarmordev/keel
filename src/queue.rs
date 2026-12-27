@@ -5,8 +5,8 @@ use crate::config::{
 use crate::cpu::{self, CpuClaim, CpuRequest};
 use crate::job_key::{self, KeyGuard};
 use crate::jobs::{
-    lock_shared_file, plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState,
-    JobStore, JobSummary, Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
+    lock_shared_file, plan_recovery, waiter_is_dead, waiter_liveness, waiter_looks_gone, JobRecord,
+    JobState, JobStore, JobSummary, Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
 };
 use crate::memory;
 pub use crate::notify::NotifyHook;
@@ -769,7 +769,7 @@ fn register_active_lease_atomic(
         memory::check_admission(
             cfg,
             node,
-            lease_id,
+            memory::Admission::Reserve(lease_id),
             ram_gb,
             gpu_mode != GpuMode::None,
             live_total_and_avail,
@@ -1492,7 +1492,14 @@ pub fn preflight_check(
             .node_by_lock_target(target)
             .ok_or_else(|| format!("unknown target '{target}'"))?;
         if ram_gb > 0.0 && state_override.is_none() {
-            memory::check_admission(cfg, nc, "", ram_gb, gpu_mode != GpuMode::None, None)?;
+            memory::check_admission(
+                cfg,
+                nc,
+                memory::Admission::Reserve(""),
+                ram_gb,
+                gpu_mode != GpuMode::None,
+                None,
+            )?;
         }
         for e in read_live_lease_entries(lock_root, target) {
             active_leases.push(ActiveLease {
@@ -1908,7 +1915,10 @@ fn build_run_snapshot(
                 })
             {
                 let lid = hm.lease_id.clone().unwrap_or_else(|| hm.ticket.clone());
-                if let Some(ex) = active_leases.iter_mut().find(|a| a.lease_id == lid) {
+                if let Some(ex) = active_leases
+                    .iter_mut()
+                    .find(|a| a.lease_id == lid && a.targets.contains(target))
+                {
                     ex.ticket = Some(hm.ticket);
                     ex.priority = hm.priority.unwrap_or(Priority::P1);
                     ex.interruptible = hm.interruptible;
@@ -2058,11 +2068,46 @@ fn acquire_kernel_flocks(
     Ok(Some(files))
 }
 
-fn send_yield_signals(layouts: &[TargetLayout], signals: &[(String, Option<String>)]) {
+fn send_yield_signals(
+    cfg: &KeelConfig,
+    prep: &PreparedRun,
+    layouts: &[TargetLayout],
+    snapshot: &ClusterSnapshot,
+    signals: &[(String, Option<String>)],
+) {
+    // The scheduler sees only the requested GPUs. Check the same host-wide budget
+    // used at admission, including pending reservations on sibling GPUs.
+    if prep.ram_gb > 0.0 && !signals.is_empty() {
+        let holders: Vec<_> = snapshot
+            .active_leases
+            .iter()
+            .filter(|a| {
+                a.ticket.is_some()
+                    && signals
+                        .iter()
+                        .any(|(t, ticket)| a.ticket == *ticket && a.targets.contains(t))
+            })
+            .map(|a| a.lease_id.as_str())
+            .collect();
+        if !prep.targets.iter().all(|t| {
+            cfg.node_by_lock_target(t).is_some_and(|node| {
+                memory::check_admission(
+                    cfg,
+                    node,
+                    memory::Admission::AfterYield(&holders),
+                    prep.ram_gb,
+                    true,
+                    None,
+                )
+                .is_ok()
+            })
+        }) {
+            return;
+        }
+    }
     for (target, ticket) in signals {
-        if let (Some(t_name), Some(layout)) = (ticket, layouts.iter().find(|l| l.target == *target))
-        {
-            let _ = write_yield_signal(&layout.state_dir, t_name);
+        if let (Some(name), Some(layout)) = (ticket, layouts.iter().find(|l| l.target == *target)) {
+            let _ = write_yield_signal(&layout.state_dir, name);
         }
     }
 }
@@ -2126,7 +2171,9 @@ fn cheap_contention_check(
                     if let Ok(raw) = fs::read_to_string(layout.state_dir.join("holder.json")) {
                         if let Ok(hm) = serde_json::from_str::<TicketMeta>(&raw) {
                             if hm.priority == Some(Priority::P2) && hm.interruptible {
-                                let _ = write_yield_signal(&layout.state_dir, &hm.ticket);
+                                // Only the scheduler can check whether yielding would free
+                                // enough memory on every target before signalling the holder.
+                                return None;
                             }
                         }
                     }
@@ -2204,7 +2251,7 @@ fn try_acquire_once(
             yield_signals,
         } => {
             if !prep.non_preempting {
-                send_yield_signals(layouts, &yield_signals);
+                send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
             effective_max_secs
         }
@@ -2214,7 +2261,7 @@ fn try_acquire_once(
             yield_signals,
         } => {
             if !prep.non_preempting {
-                send_yield_signals(layouts, &yield_signals);
+                send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
             return AcquireOutcome::Wait {
                 reason: reason.to_string(),
@@ -3059,19 +3106,6 @@ fn write_waiter_record(cfg: &KeelConfig, prep: &PreparedRun) -> Result<WaiterRec
     Ok(WaiterRecordGuard(path))
 }
 
-/// A failed process probe is not evidence that the waiter died.
-fn waiter_is_dead(rec: &WaiterRecord) -> bool {
-    if rec.pid <= 1 {
-        return true;
-    }
-    if unsafe { libc::kill(rec.pid as i32, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    }
-    proc_identity(rec.pid).is_some_and(|(_, comm, birth)| {
-        comm.contains("<defunct>") || (!rec.birth.is_empty() && birth != rec.birth)
-    })
-}
-
 fn read_waiter_records(cfg: &KeelConfig) -> impl Iterator<Item = (PathBuf, WaiterRecord)> {
     fs::read_dir(cfg.effective_lock_dir().join("waiters"))
         .into_iter()
@@ -3092,7 +3126,7 @@ fn read_waiter_records(cfg: &KeelConfig) -> impl Iterator<Item = (PathBuf, Waite
 fn report_dead_waiters(cfg: &KeelConfig) -> Vec<String> {
     let mut dead = Vec::new();
     for (path, rec) in read_waiter_records(cfg) {
-        if !waiter_is_dead(&rec) {
+        if !waiter_is_dead(rec.pid, &rec.birth) {
             continue;
         }
         let line = format!(
@@ -3708,10 +3742,8 @@ fn enqueue_lease_internal(
                 .iter()
                 .filter_map(|key| std::env::var(key).ok().map(|val| (key.clone(), val)))
                 .collect(),
-            config_path: opts
-                .config_path
-                .as_ref()
-                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+            config_path: crate::config::explicit_config_path(opts.config_path.as_deref())?
+                .map(|p| fs::canonicalize(&p).unwrap_or(p)),
             keel_bin: bin.clone(),
             uid: unsafe { libc::getuid() },
             submitted_at: now,
@@ -4135,7 +4167,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
         }
         if rec.gpu_mode == GpuMode::None
             && (rec.ram_gb > 0.0 || !rec.cpu.is_none())
-            && !waiter_is_dead(&rec)
+            && !waiter_is_dead(rec.pid, &rec.birth)
         {
             out.push(QueueViewEntry {
                 id: rec.lease_id,
@@ -4281,7 +4313,7 @@ fn signal_verified(lease_id: &str, file_uid: u32, pid: u32, birth: &str) -> Resu
     if birth.is_empty() {
         return refuse("missing process birth timestamp".into());
     }
-    let Some((proc_uid, comm, cur_birth)) = proc_identity(pid) else {
+    let Some((proc_uid, comm, cur_birth)) = crate::telemetry::proc_identity_for(pid, birth) else {
         return refuse(format!("pid {pid} not verifiable"));
     };
     if proc_uid != my_uid || cur_birth != birth {

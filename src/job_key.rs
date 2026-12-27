@@ -3,7 +3,7 @@ use crate::config::KeelConfig;
 use crate::jobs::JobStore;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id, pgroup_alive};
-use crate::telemetry::{atomic_write, proc_birth};
+use crate::telemetry::{atomic_write, proc_birth, proc_identity_for};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -87,9 +87,9 @@ impl KeyGuard {
                     });
                 }
                 if let Some((pid, birth)) = &prev.child {
-                    let current = proc_birth(*pid);
                     // When the leader exits, the process group can still contain descendants.
-                    if (current.is_empty() || birth.is_empty() || current == *birth)
+                    if (birth.is_empty()
+                        || proc_identity_for(*pid, birth).is_none_or(|(_, _, b)| b == *birth))
                         && i32::try_from(*pid).is_ok_and(|pid| pid > 1 && pgroup_alive(pid))
                     {
                         return Err(BUSY.into());
@@ -149,6 +149,19 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
+    /// Take a key that was just freed. Parallel tests fork constantly; a sibling caught between
+    /// fork and exec briefly shares the key lock, so the first try may still be refused.
+    fn acquire_freed(cfg: &KeelConfig, key: &str, lease_id: &str, attach: bool) -> KeyGuard {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match KeyGuard::acquire(cfg, key, lease_id, attach, attach) {
+                Ok(guard) => return guard,
+                Err(e) => assert!(std::time::Instant::now() < deadline, "key never freed: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn durable_attach_refuses_an_owned_key_without_waiting_for_its_holder() {
         let tmp = tempfile::tempdir().unwrap();
@@ -181,26 +194,18 @@ mod tests {
         let original = "keel-0000000000000001";
         let retry = "keel-0000000000000002";
         let mut child = std::process::Command::new("/bin/sleep")
-            .arg("5")
+            .arg("30")
             .process_group(0)
             .spawn()
             .unwrap();
         let mut guard = KeyGuard::acquire(&cfg, &key, original, true, false).unwrap();
         guard.record_child(child.id()).unwrap();
         drop(guard);
-        drop(KeyGuard::acquire(&cfg, &key, original, true, true).unwrap());
+        drop(acquire_freed(&cfg, &key, original, true));
         let denied = KeyGuard::acquire(&cfg, &key, retry, false, false).err();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(denied.unwrap().contains("duplicate job key"));
-        // Parallel tests fork constantly; a sibling caught between fork and exec briefly shares
-        // the key lock, so the key must become free soon, not necessarily on the first try.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut last = KeyGuard::acquire(&cfg, &key, retry, false, false);
-        while last.is_err() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            last = KeyGuard::acquire(&cfg, &key, retry, false, false);
-        }
-        assert!(last.is_ok(), "key never freed: {:?}", last.err());
+        acquire_freed(&cfg, &key, retry, false);
     }
 }

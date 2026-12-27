@@ -282,10 +282,15 @@ pub(crate) fn budget_sample(cfg: &KeelConfig, node: &NodeConfig) -> Option<(f64,
     Some((total, sample.available_gb.min(total)))
 }
 
+pub(crate) enum Admission<'a> {
+    Reserve(&'a str),
+    AfterYield(&'a [&'a str]),
+}
+
 pub(crate) fn check_admission(
     cfg: &KeelConfig,
     node: &NodeConfig,
-    lease_id: &str,
+    admission: Admission<'_>,
     requested: f64,
     uses_gpu: bool,
     injected: Option<(f64, f64)>,
@@ -298,7 +303,7 @@ pub(crate) fn check_admission(
         baseline = baseline.max(sibling.resident_baseline_gb);
         for entry in read_reservation_entries(cfg.effective_lock_dir(), &sibling.lock_target)? {
             if entry.ram_gb > 0.0
-                && entry.lease_id != lease_id
+                && !matches!(admission, Admission::Reserve(id) if entry.lease_id == id)
                 && !reservations.contains_key(&entry.lease_id)
                 && crate::queue::reservation_alive(&entry)
             {
@@ -306,6 +311,15 @@ pub(crate) fn check_admission(
             }
         }
     }
+    // Deduplicate by lease before projecting a gang yield across sibling GPUs.
+    let freed: f64 = match admission {
+        Admission::Reserve(_) => 0.0,
+        Admission::AfterYield(ids) => ids
+            .iter()
+            .filter_map(|id| reservations.remove(*id))
+            .map(|entry| entry.ram_gb)
+            .sum(),
+    };
     let declared: f64 = reservations.values().map(|e| e.ram_gb).sum();
     let (total, available, pending) = if let Some((total, available)) = injected {
         (total, available, declared)
@@ -343,7 +357,12 @@ pub(crate) fn check_admission(
                             .child_pid
                             .zip(e.child_birth.as_deref())
                             .filter(|(pid, birth)| {
-                                processes.get(pid).is_some_and(|p| p.start_time == *birth)
+                                processes.get(pid).is_some_and(|p| {
+                                    p.start_time == *birth
+                                        || (cfg!(target_os = "linux")
+                                            && !birth.is_empty()
+                                            && crate::telemetry::proc_birth(*pid) == *birth)
+                                })
                             })
                             .map_or(0.0, |(root, _)| {
                                 processes
@@ -381,7 +400,8 @@ pub(crate) fn check_admission(
     // The resident baseline is already reflected in live available RAM. Use it only as a
     // separate upper bound, not as another deduction from live RAM.
     let floor = host_floor(cfg, node, total);
-    let after = (available - pending - requested).min(total - baseline - declared - requested);
+    let after =
+        (available + freed - pending - requested).min(total - baseline - declared - requested);
     if after < floor {
         return Err(format!(
             "RAM headroom: {after:.1} GB after reservations, need {floor:.1} GB free"
@@ -748,7 +768,8 @@ fn credited_gb(p: &Process) -> f64 {
     if result != 0 {
         return 0.0;
     }
-    bytes_to_gb(usage.ri_phys_footprint).min(p.rss_gb)
+    // The footprint includes unified-memory allocations (such as Metal buffers) absent from RSS.
+    bytes_to_gb(usage.ri_phys_footprint)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -907,13 +928,18 @@ fn write_receipt(
 pub(crate) async fn monitor(cfg: &KeelConfig, node: &NodeConfig) -> Result<(), String> {
     ensure_state_dir(&cfg.state_dir, cfg.lock_group.as_deref())?;
     let path = host_sample_path(cfg, node);
-    let _lock = match locked_file(&path.with_extension("lock"), true, 0o644) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+    let lock_path = path.with_extension("lock");
+    let interval = Duration::from_secs(SAMPLE_SECS as u64);
+    // Stay on standby until the current sampler exits or the collector cancels this task.
+    let _lock = loop {
+        match locked_file(&lock_path, true, 0o644) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(interval).await,
+            Err(e) => return Err(e.to_string()),
+        }
     };
     let mut guard = load(&path).unwrap_or_default();
-    let mut ticker = tokio::time::interval(Duration::from_secs(SAMPLE_SECS as u64));
+    let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;

@@ -460,6 +460,41 @@ fn unclaimable_record(rig: &Rig, id: &str, keel_bin: &str, submitted_at: i64) ->
 }
 
 #[test]
+fn reused_waiter_pid_from_another_account_does_not_block_recovery() {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid="])
+        .output()
+        .unwrap();
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&pid| {
+            pid > 1
+                && unsafe { libc::kill(pid as i32, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                && !keel::telemetry::proc_birth(pid).is_empty()
+        })
+    else {
+        return; // Root or a host that hides other accounts' processes.
+    };
+    let rig = Rig::new(true);
+    let id = "keel-00000000000000f1";
+    let now = chrono::Utc::now().timestamp();
+    let mut job = unclaimable_record(&rig, id, "/usr/bin/false", now);
+    job.waiter_pid = pid;
+    job.waiter_birth = "previous boot".into();
+    JobStore::open(&rig.cfg).unwrap().create(&job).unwrap();
+    let waiters = rig.cfg.lock_dir.join("waiters");
+    fs::create_dir_all(&waiters).unwrap();
+    let record = serde_json::json!({"lease_id":id, "targets":job.targets, "owner":job.owner,
+        "gpu_mode":job.gpu_mode, "ram_gb":0.0, "pid":pid, "birth":job.waiter_birth});
+    fs::write(waiters.join(format!("{id}.json")), record.to_string()).unwrap();
+    let tick = daemon_tick(&rig.cfg, now).unwrap();
+    assert_eq!(tick.requeued_jobs, [id]);
+    assert_eq!(tick.dead_waiters, [id]);
+}
+
+#[test]
 fn waiter_that_keeps_dying_is_closed_as_failed_instead_of_looping_forever() {
     let rig = Rig::new(true);
     let id = "keel-00000000000000c1";

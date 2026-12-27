@@ -277,12 +277,43 @@ pub fn open_keel_db(db_path: &Path, lock_group: Option<&str>) -> Result<Connecti
     Err(last_err)
 }
 
-/// Query kernel process identity `(uid, comm_basename, lstart)` via `/bin/ps` (defeats PID reuse & spoofing).
-/// Placing `comm=` last prevents macOS `ps` from truncating long install paths to 16 characters.
+/// Kernel process identity `(uid, comm_basename, birth)` for newly recorded owners.
 pub fn proc_identity(pid: u32) -> Option<(u32, String, String)> {
+    proc_identity_for(pid, "")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_identity(pid: u32) -> Option<(u32, String, String)> {
+    use std::io::Read;
+    let mut stat = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+    let uid = stat.metadata().ok()?.uid();
+    let mut raw = Vec::new();
+    stat.read_to_end(&mut raw).ok()?;
+    let line = String::from_utf8_lossy(&raw);
+    // The parenthesized comm may itself contain spaces and closing parentheses.
+    let (head, rest) = line.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?; // field 3
+    let ticks: u64 = fields.nth(18)?.parse().ok()?; // field 22, independent of wall time
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let comm = if state == "Z" { "<defunct>" } else { comm };
+    Some((uid, comm.into(), format!("{}:{ticks}", boot.trim())))
+}
+
+pub(crate) fn proc_identity_for(pid: u32, recorded: &str) -> Option<(u32, String, String)> {
     if pid <= 1 {
         return None;
     }
+    // Existing records contain a space-separated ps date. Compare those in their original
+    // format rather than declaring every live job dead during an upgrade.
+    #[cfg(target_os = "linux")]
+    if !recorded.contains(' ') {
+        return linux_identity(pid);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = recorded;
+    // Placing comm last keeps macOS ps from truncating long install paths.
     let out = Command::new("/bin/ps")
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
@@ -339,7 +370,8 @@ pub fn is_lease_pid_alive(pid: u32, expected_birth: &str) -> bool {
     // A failed ps probe is not proof of death. Keep the reservation until
     // the kernel reports ESRCH or we can prove that the PID was reused.
     expected_birth.is_empty()
-        || proc_identity(pid).is_none_or(|(_, _, birth)| birth == expected_birth)
+        || proc_identity_for(pid, expected_birth)
+            .is_none_or(|(_, _, birth)| birth == expected_birth)
 }
 
 /// Tri-state flock probe: `Some(true)` locked, `Some(false)` free, `None` unreadable/unknown.
@@ -426,10 +458,9 @@ pub fn read_lock_holders(
         for e in &live_entries {
             push_pid(e.pid);
             if let Some(cp) = e.child_pid {
-                if e.child_birth
-                    .as_deref()
-                    .is_none_or(|b| b.is_empty() || proc_birth(cp) == b)
-                {
+                if e.child_birth.as_deref().is_none_or(|b| {
+                    b.is_empty() || proc_identity_for(cp, b).is_some_and(|(_, _, birth)| birth == b)
+                }) {
                     push_pid(cp);
                 }
             }

@@ -2,6 +2,28 @@ use keel::config::{KeelConfig, NodeConfig, NodeKind};
 use keel::queue::{proc_birth, reserve_ram_atomic};
 use keel::telemetry::read_live_lease_entries;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_owner_birth_uses_boot_id_and_start_ticks_not_wall_time() {
+    let pid = std::process::id();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let ticks = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let birth = format!("{}:{ticks}", boot.trim());
+    assert_eq!(proc_birth(pid), birth);
+    assert!(keel::telemetry::is_lease_pid_alive(pid, &birth));
+    assert!(!keel::telemetry::is_lease_pid_alive(
+        pid,
+        &format!("other-boot:{ticks}")
+    ));
+}
+
 #[test]
 fn live_ram_lease_remains_visible_across_timezones() {
     let tmp = tempfile::tempdir().unwrap();

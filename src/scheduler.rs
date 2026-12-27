@@ -790,6 +790,55 @@ fn evaluate_queued_request(
     targets.sort();
     targets.dedup();
 
+    let can_yield = |a: &ActiveLease, target: &String| {
+        a.owner_alive
+            && a.priority == Priority::P2
+            && a.interruptible
+            && a.targets.contains(target)
+            && (a.gpu_mode == GpuMode::Exclusive
+                || (a.gpu_mode == GpuMode::Shared && req.gpu_mode == GpuMode::Exclusive))
+    };
+    // A gang can need several holders to yield together. Never signal any of them
+    // unless the entire request fits after releasing their declared memory.
+    let check_ram = |after_yield: bool| {
+        if req.ram_gb == 0.0 {
+            return Ok(());
+        }
+        for t in &targets {
+            let node = nodes[t.as_str()];
+            let (Some(tot), Some(avail)) = (node.ram_total_gb, node.ram_available_gb) else {
+                return Err(DeferReason::TelemetryUnavailable { target: t.clone() });
+            };
+            let freed: f64 = if after_yield {
+                snapshot
+                    .active_leases
+                    .iter()
+                    .filter(|a| can_yield(a, t))
+                    .map(|a| a.ram_gb)
+                    .sum()
+            } else {
+                0.0
+            };
+            let check = RamBudgetCheck {
+                total_gb: tot,
+                resident_models_gb: node.resident_baseline_gb,
+                active_declared_gb: (acct[t.as_str()].declared_ram_gb - freed).max(0.0),
+                live_available_gb: avail + freed,
+                safety_margin_gb: node.ram_safety_margin_gb,
+                gpu_wired_limit_gb: node.gpu_wired_limit_gb,
+                requested_gb: req.ram_gb,
+                uses_gpu: req.gpu_mode != GpuMode::None,
+            };
+            if let Err(detail) = verify_ram_budget(&check) {
+                return Err(DeferReason::RamBudgetExceeded {
+                    target: t.clone(),
+                    detail,
+                });
+            }
+        }
+        Ok(())
+    };
+
     let defer = |acct: &mut HashMap<&str, TargetAccounting>,
                  actions: &mut Vec<Action>,
                  reason: DeferReason,
@@ -849,20 +898,24 @@ fn evaluate_queued_request(
             })
         });
         if let Some(busy_t) = gpu_busy {
-            if !global_legacy && matches!(eff_prio, Priority::P0 | Priority::P1) {
-                for active in snapshot.active_leases.iter().filter(|a| {
-                    a.owner_alive
-                        && a.priority == Priority::P2
-                        && a.interruptible
-                        && a.targets.iter().any(|at| at == busy_t)
-                }) {
-                    if yielded.insert((busy_t.clone(), active.lease_id.clone())) {
-                        actions.push(Action::YieldP2 {
-                            target: busy_t.clone(),
-                            holder_lease_id: active.lease_id.clone(),
-                            holder_ticket: active.ticket.clone(),
-                            requested_by: req.lease_id.clone(),
-                        });
+            if !global_legacy
+                && matches!(eff_prio, Priority::P0 | Priority::P1)
+                && check_ram(true).is_ok()
+            {
+                for target in &targets {
+                    for active in snapshot
+                        .active_leases
+                        .iter()
+                        .filter(|a| can_yield(a, target))
+                    {
+                        if yielded.insert((target.clone(), active.lease_id.clone())) {
+                            actions.push(Action::YieldP2 {
+                                target: target.clone(),
+                                holder_lease_id: active.lease_id.clone(),
+                                holder_ticket: active.ticket.clone(),
+                                requested_by: req.lease_id.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -936,42 +989,8 @@ fn evaluate_queued_request(
         }
     }
 
-    if req.ram_gb > 0.0 {
-        for t in &targets {
-            let node = nodes[t.as_str()];
-            let (Some(tot), Some(avail)) = (node.ram_total_gb, node.ram_available_gb) else {
-                return defer(
-                    acct,
-                    actions,
-                    DeferReason::TelemetryUnavailable { target: t.clone() },
-                    250,
-                );
-            };
-            let check = RamBudgetCheck {
-                total_gb: tot,
-                resident_models_gb: node.resident_baseline_gb,
-                active_declared_gb: acct
-                    .get(t.as_str())
-                    .map(|a| a.declared_ram_gb)
-                    .unwrap_or(0.0),
-                live_available_gb: avail,
-                safety_margin_gb: node.ram_safety_margin_gb,
-                gpu_wired_limit_gb: node.gpu_wired_limit_gb,
-                requested_gb: req.ram_gb,
-                uses_gpu: req.gpu_mode != GpuMode::None,
-            };
-            if let Err(detail) = verify_ram_budget(&check) {
-                return defer(
-                    acct,
-                    actions,
-                    DeferReason::RamBudgetExceeded {
-                        target: t.clone(),
-                        detail,
-                    },
-                    250,
-                );
-            }
-        }
+    if let Err(reason) = check_ram(false) {
+        return defer(acct, actions, reason, 250);
     }
 
     for t in &targets {
@@ -1229,7 +1248,7 @@ mod tests {
 
     #[test]
     fn emits_yield_p2_and_fatal_rejection_deterministically() {
-        let snap = ClusterSnapshot {
+        let mut snap = ClusterSnapshot {
             nodes: vec![NodeState::healthy_local("g1", 64.0, 50.0)],
             active_leases: vec![ActiveLease {
                 lease_id: "batch-1".into(),
@@ -1255,6 +1274,31 @@ mod tests {
         assert_eq!(run1, decide(&snap, 500));
         assert!(run1.iter().any(|a| matches!(a, Action::YieldP2 { holder_lease_id, requested_by, .. } if holder_lease_id == "batch-1" && requested_by == "p0-work")));
         assert!(run1.iter().any(|a| matches!(a, Action::RejectFatal { lease_id, reason: FatalReason::UnknownTarget { .. } } if lease_id == "bad-target")));
+        snap.queued[0].ram_gb = 40.0;
+        snap.active_leases[0].ram_gb = 5.0;
+        let yields = |s: &ClusterSnapshot| {
+            decide(s, 500)
+                .iter()
+                .any(|a| matches!(a, Action::YieldP2 { .. }))
+        };
+        assert!(!yields(&snap)); // 50 available + 5 freed < 40 requested + 17.92 floor.
+        snap.active_leases[0].ram_gb = 8.0;
+        assert!(yields(&snap));
+        snap.nodes.push(NodeState::healthy_local("g2", 64.0, 40.0));
+        snap.queued[0].targets.push("g2".into());
+        assert!(!yields(&snap));
+        let mut second = snap.active_leases[0].clone();
+        second.lease_id = "batch-2".into();
+        second.ticket = Some("0002-1-1-aaaa1111.json".into());
+        second.targets = vec!["g2".into()];
+        second.ram_gb = 18.0;
+        snap.active_leases.push(second);
+        let actions = decide(&snap, 500);
+        for id in ["batch-1", "batch-2"] {
+            assert!(actions.iter().any(
+                |a| matches!(a, Action::YieldP2 { holder_lease_id, .. } if holder_lease_id == id)
+            ));
+        }
         let legacy = ClusterSnapshot {
             legacy_fifo_mode: true,
             ..snap
