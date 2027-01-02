@@ -3,6 +3,8 @@
 **An idle GPU can still be full.** Keel queues GPU jobs and reserves host
 RAM on Apple Silicon Macs and Linux NVIDIA machines.
 
+> **Support independent open tools & local-AI R&D:** I build Keel and my other open tools and local-AI research out of pocket, with no lab or VC funding. If this saves you time or a crashed run, you can support future releases and GPU runs here: [ko-fi.com/plotarmordev](https://ko-fi.com/plotarmordev)
+
 I built Keel because my model server can sit at 0% GPU while its weights still
 occupy most of my Mac's unified memory. Starting a benchmark then can take down
 both jobs. Now I tell Keel how much RAM the run needs and let it pick a machine.
